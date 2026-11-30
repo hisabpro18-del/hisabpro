@@ -23,6 +23,18 @@ function printReport(title, sub, head, rows, foot) {
         <div style="margin-top:8px;color:#777">${t('Printed')} ${fmt.dateTime(new Date())} · HisabPro</div></div>`);
 }
 const shareBar = () => html`<div class="mt-3 grid grid-cols-2 gap-2"><button type="button" class="btn btn-outline h-10 justify-center" data-share>${icon('arrowRight')}WhatsApp</button><button type="button" class="btn btn-outline h-10 justify-center" data-printr>${icon('printer')}${t('Print / PDF')}</button></div>`;
+// the search above a report's list
+const searchBox = (placeholder, value) => html`<div class="relative mt-3"><span class="pointer-events-none absolute inset-y-0 start-3 flex items-center text-muted">${icon('search', 'w-4 h-4')}</span><input class="input h-11 w-full ps-9" type="search" data-rq value="${value}" placeholder="${t(placeholder)}" autocomplete="off" aria-label="${t('Search')}"></div>`;
+// does a row match the search? Words match anywhere; a number (0300-12…, 0300 12…) also matches a phone written with or without dashes
+function matches(q, ...vals) {
+    const s = String(q || '').trim().toLowerCase();
+    if (!s) return true;
+    const digits = /^[\d\s+-]+$/.test(s) ? s.replace(/\D/g, '') : '';
+    return vals.some(v => { const x = String(v || '').toLowerCase(); return x.includes(s) || (digits.length >= 3 && x.replace(/\D/g, '').includes(digits)); });
+}
+const partyHit = (q, x) => matches(q, x.name, x.phone, x.city, x.contactPerson);
+const stockHit = (q, x) => matches(q, x.name, x.place);
+const payHit = (q, x) => matches(q, x.partyName, x.number, x.reference);
 
 HP.page('/m/reports', {
     title: 'Reports', mobile: true, perm: 'reports.view',
@@ -31,6 +43,7 @@ HP.page('/m/reports', {
         let preset = M().PERIODS.some(p => p[0] === query.preset) ? query.preset : tab === 'overview' ? 'today' : 'month';
         let sub = 'all', dir = '', mode = '', at = 'ALL', bal = 'RECV';
         let last = null; // the data on screen (for WhatsApp / print)
+        let rq = '', drawRows = null; // the search on the list, and redrawing just the list (the keyboard stays open)
         const frame = () => {
             ui.mount(el, html`<div class="thin-scroll -mx-4 flex gap-2 overflow-x-auto px-4 pb-1" data-tabsm>${TABS.map(([v, l]) => html`<button type="button" class="chip shrink-0 normal-case ${v === tab ? 'chip-on' : ''}" data-tab="${v}">${t(l)}</button>`)}</div>
               <div class="mt-3">${M().chips('period', [...M().PERIODS, ['year', 'This year']], preset)}</div>
@@ -67,7 +80,7 @@ HP.page('/m/reports', {
             const r = await api.get('/api/reports/parties', { type, preset });
             last = r;
             const T = r.totals;
-            const rows = vendor || sub === 'all' ? r.rows.slice().sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance) || a.name.localeCompare(b.name))
+            const all = vendor || sub === 'all' ? r.rows.slice().sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance) || a.name.localeCompare(b.name))
                 : r.rows.filter(x => (bal === 'RECV' ? x.balance > 0 : x.balance < 0)).sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance));
             ui.mount(body(), html`${vendor ? '' : M().seg2('sub', [['all', 'All customers'], ['bal', 'Due & advance']], sub)}
               ${vendor ? html`<div class="grid grid-cols-3 gap-2">${M().stat('Total billed', fmt.money(T.out))}${M().stat('Total paid', fmt.money(T.in), 'good')}${M().stat('Remaining', fmt.money(T.receivable), 'bad')}</div>`
@@ -75,26 +88,28 @@ HP.page('/m/reports', {
                 : html`<div class="mt-3 grid grid-cols-2 gap-2"><button type="button" class="text-start" data-bal="RECV">${M().stat('Due · لینا ہے', fmt.money(T.receivable), 'warn', `${r.rows.filter(x => x.balance > 0).length} ${t('customers')}`)}</button>
                     <button type="button" class="text-start" data-bal="ADV">${M().stat('Advance · دینا ہے', fmt.money(T.advance), 'good', `${r.rows.filter(x => x.balance < 0).length} ${t('customers')}`)}</button></div>
                   <div class="mt-3">${M().seg2('bal', [['RECV', 'Due / receivable'], ['ADV', 'Advance / payable']], bal)}</div>`}
-              ${shareBar()}
+              ${shareBar()}${searchBox(vendor ? 'Search vendor: name, phone or city' : 'Search customer: name, phone or city', rq)}
               <div class="mt-3" data-list></div><p class="mt-4 text-center text-xs text-muted" dir="ltr">${rangeLine(r.range)}</p>`);
-            M().longList(el.querySelector('[data-list]'), rows, x => {
+            drawRows = () => M().longList(el.querySelector('[data-list]'), all.filter(x => partyHit(rq, x)), x => {
                 const extra = vendor ? `${t('Billed')} ${fmt.money(x.out)} · ${t('Paid')} ${fmt.money(x.in)}`
                     : sub === 'all' ? `${t('Out')} ${fmt.money(x.out)} · ${t('In')} ${fmt.money(x.in)}`
                     : x.nextDate ? `${t('Will pay by')} ${fmt.date(x.nextDate)}` : x.lastPaymentAt ? `${t('Last payment')} ${daysAgo(x.lastPaymentAt)} ${t('days ago')}` : t('No payment yet');
                 return html`<a href="/m/statement/${x.id}?preset=${preset}" data-link class="flex items-center gap-3 px-4 py-3">${M().avatar(x.name, vendor ? 'bad' : 'warn')}
                     <span class="min-w-0 flex-1"><span class="block truncate font-medium">${x.name}</span><span class="block truncate text-xs text-muted">${[vendor ? x.contactPerson : '', x.phone, x.city].filter(Boolean).join(' · ') || '—'}</span><span class="block text-xs text-muted">${extra}</span></span>${M().amountRow(type, x.balance)}</a>`;
-            }, { none: M().empty(vendor ? 'No vendor activity yet.' : 'No customers in this list.') });
+            }, { none: M().empty(rq.trim() ? 'Nothing matches.' : vendor ? 'No vendor activity yet.' : 'No customers in this list.') });
+            drawRows();
         }
         async function stockReport() {
             const [locs, r] = await Promise.all([api.get('/api/stock/locations'), api.get('/api/reports/location-stock', { preset, at })]);
             last = r;
             ui.mount(body(), html`<div class="thin-scroll -mx-4 flex gap-2 overflow-x-auto px-4 pb-1">${[['ALL', t('All godowns & addas')], ['SHOP', t('Shop counter')], ...locs.map(l => [l.id, l.name])].map(([v, l]) => html`<button type="button" class="chip shrink-0 normal-case ${v === at ? 'chip-on' : ''}" data-at="${v}">${l}</button>`)}</div>
               <div class="mt-3 grid grid-cols-3 gap-2">${M().stat('Products', String(r.rows.length))}${M().stat('Low', String(r.rows.filter(x => x.status === 'LOW').length), 'warn')}${M().stat('Zero', String(r.rows.filter(x => x.status === 'OUT').length), 'bad')}</div>
-              ${shareBar()}<div class="mt-3" data-list></div><p class="mt-4 text-center text-xs text-muted" dir="ltr">${rangeLine(r.range)}</p>`);
-            M().longList(el.querySelector('[data-list]'), r.rows, x => html`<div class="px-4 py-3"><div class="flex items-center justify-between gap-2"><span class="min-w-0 truncate font-medium">${x.name}</span>
+              ${shareBar()}${searchBox('Search product or place', rq)}<div class="mt-3" data-list></div><p class="mt-4 text-center text-xs text-muted" dir="ltr">${rangeLine(r.range)}</p>`);
+            drawRows = () => M().longList(el.querySelector('[data-list]'), r.rows.filter(x => stockHit(rq, x)), x => html`<div class="px-4 py-3"><div class="flex items-center justify-between gap-2"><span class="min-w-0 truncate font-medium">${x.name}</span>
                 <span class="font-bold ${x.status === 'OUT' ? 'text-bad' : x.status === 'LOW' ? 'text-warn' : ''}">${fmt.qty(x.current)} ${x.unit}</span></div>
                 <div class="text-xs text-muted">${at === 'ALL' ? x.place + ' · ' : ''}${t('Opening')} ${fmt.qty(x.opening)} · ${t('In')} +${fmt.qty(x.in)} · ${t('Out')} −${fmt.qty(x.out)}${x.status !== 'OK' ? html` · <span class="font-semibold ${x.status === 'OUT' ? 'text-bad' : 'text-warn'}">${x.status === 'OUT' ? t('Zero') : t('Low')}</span>` : ''}</div></div>`,
-                { none: M().empty('No stock moved in godowns or addas yet.') });
+                { none: M().empty(rq.trim() ? 'Nothing matches.' : 'No stock moved in godowns or addas yet.') });
+            drawRows();
         }
         async function payments() {
             const r = await api.get('/api/reports/payments', { preset, direction: dir, mode });
@@ -102,39 +117,45 @@ HP.page('/m/reports', {
             const T = r.totals;
             ui.mount(body(), html`<div class="grid grid-cols-2 gap-2">${M().seg2('dir', [['', 'All'], ['IN', 'In'], ['OUT', 'Out']], dir)}${M().seg2('mode', [['', 'All'], ['CASH', 'Cash'], ['ONLINE', 'Online']], mode)}</div>
               <div class="mt-3 grid grid-cols-2 gap-2">${M().stat('Cash in', fmt.money(T.cashIn), 'good')}${M().stat('Online in', fmt.money(T.onlineIn), 'good')}${M().stat('Total out', fmt.money(T.out), 'bad', `${t('Cash')} ${fmt.money(T.cashOut)} · ${t('Online')} ${fmt.money(T.onlineOut)}`)}${M().stat('Net cash flow', fmt.money(T.net), T.net < 0 ? 'bad' : 'good')}</div>
-              ${shareBar()}<div class="mt-3" data-list></div><p class="mt-4 text-center text-xs text-muted" dir="ltr">${rangeLine(r.range)}</p>`);
-            M().longList(el.querySelector('[data-list]'), r.rows, x => html`<div class="flex items-start gap-3 px-4 py-3"><span class="min-w-0 flex-1">
+              ${shareBar()}${searchBox('Search name, number or reference', rq)}<div class="mt-3" data-list></div><p class="mt-4 text-center text-xs text-muted" dir="ltr">${rangeLine(r.range)}</p>`);
+            drawRows = () => M().longList(el.querySelector('[data-list]'), r.rows.filter(x => payHit(rq, x)), x => html`<div class="flex items-start gap-3 px-4 py-3"><span class="min-w-0 flex-1">
                 <span class="block truncate font-medium">${x.partyName || (x.direction === 'IN' ? t('Other income') : t('Other payout'))}</span>
                 <span class="block text-xs text-muted">${fmt.dateTime(x.date)} · ${x.number} · ${t(M().METHOD_TEXT[x.method] || x.method)}${x.reference ? ' · ' + x.reference : ''}${M().photoIcons(x.photos)}</span></span>
                 <span class="text-end"><span class="block font-semibold ${x.direction === 'IN' ? 'text-good' : 'text-bad'}">${x.direction === 'IN' ? '+' : '−'}${fmt.money(x.amount)}</span><span class="block text-[11px] text-muted">${x.mode === 'CASH' ? t('Cash') : t('Online')}</span></span></div>`,
-                { none: M().empty('No payments in this period.') });
+                { none: M().empty(rq.trim() ? 'Nothing matches.' : 'No payments in this period.') });
+            drawRows();
         }
         // WhatsApp / print what is on screen
         const share = asPrint => {
             if (!last) return;
             const range = rangeLine(last.range);
             if (tab === 'customers' || tab === 'vendors') {
-                const vendor = tab === 'vendors', T = last.totals;
-                const rows = vendor || sub === 'all' ? last.rows : last.rows.filter(x => (bal === 'RECV' ? x.balance > 0 : x.balance < 0));
-                const title = vendor ? t('All vendors') : sub === 'all' ? t('All customers') : bal === 'RECV' ? t('Customers who owe (due)') : t('Customers with advance');
+                const vendor = tab === 'vendors';
+                const rows = (vendor || sub === 'all' ? last.rows : last.rows.filter(x => (bal === 'RECV' ? x.balance > 0 : x.balance < 0))).filter(x => partyHit(rq, x));
+                const sum = k => rows.reduce((a, x) => a + (x[k] || 0), 0);
+                const T = { out: sum('out'), in: sum('in'), balance: sum('balance') };
+                const title = (vendor ? t('All vendors') : sub === 'all' ? t('All customers') : bal === 'RECV' ? t('Customers who owe (due)') : t('Customers with advance')) + (rq.trim() ? ` · ${t('Search')}: ${rq.trim()}` : '');
                 if (asPrint) return printReport(title, range, [{ l: t('Name') }, { l: t('Phone') }, { l: t('City') }, { l: vendor ? t('Billed') : t('Out'), r: 1 }, { l: vendor ? t('Paid') : t('In'), r: 1 }, { l: t('Balance'), r: 1 }],
                     rows.map(x => [x.name + (vendor && x.contactPerson ? ` (${x.contactPerson})` : ''), x.phone || '', x.city || '', fmt.money(x.out), fmt.money(x.in), fmt.money(x.balance)]), ['', '', '', fmt.money(T.out), fmt.money(T.in), fmt.money(T.balance)]);
-                return waShare([`*${M().shopName()} — ${title}*`, range, '', ...rows.slice(0, 60).map(x => `${x.name}${x.phone ? ' · ' + x.phone : ''}: ${fmt.money(x.balance)}`), rows.length > 60 ? `… ${rows.length - 60} ${t('more')}` : '', '', `*${t('Total')}: ${fmt.money(rows.reduce((a, x) => a + x.balance, 0))}*`].join('\n'));
+                return waShare([`*${M().shopName()} — ${title}*`, range, '', ...rows.slice(0, 60).map(x => `${x.name}${x.phone ? ' · ' + x.phone : ''}: ${fmt.money(x.balance)}`), rows.length > 60 ? `… ${rows.length - 60} ${t('more')}` : '', '', `*${t('Total')}: ${fmt.money(T.balance)}*`].join('\n'));
             }
             if (tab === 'stock') {
+                const rows = last.rows.filter(x => stockHit(rq, x));
                 if (asPrint) return printReport(t('Godown stock'), range, [{ l: t('Place') }, { l: t('Product') }, { l: t('Opening'), r: 1 }, { l: t('In'), r: 1 }, { l: t('Out'), r: 1 }, { l: t('Now'), r: 1 }],
-                    last.rows.map(x => [x.place, x.name, fmt.qty(x.opening), fmt.qty(x.in), fmt.qty(x.out), `${fmt.qty(x.current)} ${x.unit}`]));
-                return waShare([`*${M().shopName()} — ${t('Godown stock')}*`, range, '', ...last.rows.slice(0, 80).map(x => `${x.place} · ${x.name}: ${fmt.qty(x.current)} ${x.unit}${x.status === 'OUT' ? ' ❌' : x.status === 'LOW' ? ' ⚠️' : ''}`)].join('\n'));
+                    rows.map(x => [x.place, x.name, fmt.qty(x.opening), fmt.qty(x.in), fmt.qty(x.out), `${fmt.qty(x.current)} ${x.unit}`]));
+                return waShare([`*${M().shopName()} — ${t('Godown stock')}*`, range, '', ...rows.slice(0, 80).map(x => `${x.place} · ${x.name}: ${fmt.qty(x.current)} ${x.unit}${x.status === 'OUT' ? ' ❌' : x.status === 'LOW' ? ' ⚠️' : ''}`)].join('\n'));
             }
             if (tab === 'payments') {
                 const T = last.totals;
+                const rows = last.rows.filter(x => payHit(rq, x));
+                const net = rows.reduce((a, x) => a + (x.direction === 'IN' ? x.amount : -x.amount), 0);
                 if (asPrint) return printReport(t('All payments'), range, [{ l: t('Date') }, { l: t('No') }, { l: t('Party') }, { l: t('Type') }, { l: t('Mode') }, { l: t('Amount'), r: 1 }],
-                    last.rows.map(x => [fmt.dateTime(x.date), x.number, x.partyName || '—', x.direction === 'IN' ? t('In') : t('Out'), x.mode === 'CASH' ? t('Cash') : t('Online'), fmt.money(x.amount)]), ['', '', '', '', t('Net'), fmt.money(T.net)]);
+                    rows.map(x => [fmt.dateTime(x.date), x.number, x.partyName || '—', x.direction === 'IN' ? t('In') : t('Out'), x.mode === 'CASH' ? t('Cash') : t('Online'), fmt.money(x.amount)]), ['', '', '', '', t('Net'), fmt.money(net)]);
                 return waShare([`*${M().shopName()} — ${t('Payments')}*`, range, '', `${t('Cash in')}: ${fmt.money(T.cashIn)}`, `${t('Online in')}: ${fmt.money(T.onlineIn)}`, `${t('Total out')}: ${fmt.money(T.out)}`, `*${t('Net cash flow')}: ${fmt.money(T.net)}*`].join('\n'));
             }
         };
         frame();
-        ui.on(el, 'click', '[data-tab]', (e, b) => { tab = b.dataset.tab; if (tab !== 'overview' && preset === 'today' && !query.preset) preset = 'month'; frame(); });
+        ui.on(el, 'click', '[data-tab]', (e, b) => { tab = b.dataset.tab; rq = ''; drawRows = null; if (tab !== 'overview' && preset === 'today' && !query.preset) preset = 'month'; frame(); });
         ui.on(el, 'click', '[data-chips="period"] [data-v]', (e, b) => { preset = b.dataset.v; frame(); });
         ui.on(el, 'click', '[data-seg2="sub"] [data-v]', (e, b) => { sub = b.dataset.v; load(); });
         ui.on(el, 'click', '[data-seg2="bal"] [data-v]', (e, b) => { bal = b.dataset.v; load(); });
@@ -143,6 +164,7 @@ HP.page('/m/reports', {
         ui.on(el, 'click', '[data-seg2="mode"] [data-v]', (e, b) => { mode = b.dataset.v; load(); });
         ui.on(el, 'click', '[data-at]', (e, b) => { at = b.dataset.at; load(); });
         ui.on(el, 'click', '[data-photo]', (e, b) => M().viewPhoto(b.dataset.photo));
+        ui.on(el, 'input', '[data-rq]', (e, i) => { rq = i.value; if (drawRows) drawRows(); });
         ui.on(el, 'click', '[data-share]', () => share(false));
         ui.on(el, 'click', '[data-printr]', () => share(true));
     },

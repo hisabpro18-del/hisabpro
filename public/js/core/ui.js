@@ -108,12 +108,12 @@
         return true;
     }
 
-    function confirm({ title = 'Are you sure?', message = '', ok = 'Confirm', danger = false } = {}) {
+    function confirm({ title = 'Are you sure?', message = '', ok = 'Confirm', cancel = t('Cancel'), danger = false } = {}) {
         return new Promise(resolve => {
             let done = false;
             const m = modal({
                 title, width: 440, body: html`<p class="text-sm text-muted">${message}</p>`,
-                footer: html`<button class="btn btn-outline" data-close>${t('Cancel')}</button><button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-ok>${ok}</button>`,
+                footer: html`<button class="btn btn-outline" data-close>${cancel}</button><button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-ok>${ok}</button>`,
                 onClose: () => { if (!done) resolve(false); },
             });
             m.el.querySelector('[data-ok]').addEventListener('click', () => { done = true; m.close(); resolve(true); });

@@ -1,4 +1,4 @@
-// Phone app — stock places: Godown Management (stock by godown, + / − on every product, multi-item dispatch slips),
+// Phone app — stock places: Godown Management (stock by godown, + / − on every product, "Update many" with one slip),
 // Add Godown Stock (home quick action: a product, new or existing, and its stock in seconds) and Transport Adda (goods
 // arriving at a transport station from another city, picked up to a godown / the shop, loader slip on WhatsApp).
 // Their stock is part of the shop's total stock (server: src/routes/stock.js). Building blocks: HP.mob (mobile.js).
@@ -10,7 +10,12 @@ const LAST = 'hp.lastGodown';
 const lastPlace = () => { try { return localStorage.getItem(LAST) || ''; } catch { return ''; } };
 const setLastPlace = v => { try { localStorage.setItem(LAST, v); } catch { } };
 const unitsOf = p => [{ unitId: p.baseUnitId || '', name: p.baseUnit || t('unit'), factor: 1 }, ...(p.altUnits || []).map(u => ({ unitId: u.unitId, name: u.name, factor: Number(u.factor) || 1 }))];
-const unitSelect = (p, name = 'unitId') => html`<select class="input h-12" name="${name}" aria-label="${t('Unit')}">${unitsOf(p).map(u => html`<option value="${u.unitId}">${u.name}</option>`)}</select>`;
+// no unit picked = the product's own (base) unit
+const unitName = (p, uid) => ((uid ? unitsOf(p).find(u => u.unitId === uid) : unitsOf(p)[0]) || {}).name || '';
+const unitOptions = (p, cur) => html`${unitsOf(p).map(u => html`<option value="${u.unitId}" ${(u.unitId || '') === (cur || '') ? raw('selected') : ''}>${u.name}</option>`)}`;
+// p.unitId (when set) is the unit chosen before, e.g. on the "Update many" list
+const unitSelect = (p, name = 'unitId') => html`<select class="input h-12" name="${name}" aria-label="${t('Unit')}">${unitOptions(p, p.unitId)}</select>`;
+const num = v => Number(String(v || '').trim().replace(',', '.'));
 // the driver / loader's mobile (remembered for the next slip) and the one written on a slip ("name · 0300-…")
 const LOADER = 'hp.lastLoader';
 const lastLoader = () => { try { return localStorage.getItem(LOADER) || ''; } catch { return ''; } };
@@ -66,10 +71,16 @@ function stockSlip(s, { loader } = {}) {
     };
 }
 
+// after stock comes in: "Make the slip?" — yes shows it (only the items of this entry) for WhatsApp / print
+async function offerSlip(s, { loader, phone = '' } = {}) {
+    const n = s.items.length;
+    const ok = await ui.confirm({ title: t('Make the slip?'), message: `${s.number} · ${n} ${n === 1 ? t('item') : t('items')}: ${s.items.slice(0, 10).map(i => `${i.name} ${fmt.qty(i.qty)} ${i.unitName || ''}`.trim()).join(', ')}${n > 10 ? ` … +${n - 10}` : ''}`, ok: t('Make slip'), cancel: t('No') });
+    if (ok) M().showSlip(stockSlip(s, { loader }), phone);
+}
+
 // one product's stock in / out at a place (+ / − on a row), or several products out together (dispatch)
 async function stockMoveForm({ place, locs, items, dir, onDone, loader }) {
     const adda = place && place !== SHOP && (locs.find(l => l.id === place) || {}).kind === 'ADDA';
-    const single = items.length === 1;
     const targets = [[SHOP, t('Shop counter')], ...locs.filter(l => l.id !== place && l.active !== false).map(l => [l.id, `${l.kind === 'ADDA' ? '🚚 ' : ''}${l.name}`])].filter(x => x[0] !== place);
     const outTo = adda ? [...targets.filter(x => x[0] !== SHOP || true), ['OUT', t('Handed over / out of the business')]] : [...targets, ['OUT', t('Out — customer / other')]];
     ui.formDrawer({
@@ -83,9 +94,8 @@ async function stockMoveForm({ place, locs, items, dir, onDone, loader }) {
                 ${adda ? ui.field({ label: 'Bilty no', name: 'biltyNo', half: true, placeholder: 'optional' }) : ''}` : ''}
             ${ui.field({ label: 'Note', name: 'note', placeholder: 'optional', half: adda && dir === 'OUT' })}</div>`,
         async onSubmit(v, d) {
-            const lines = items.map((p, i) => ({ productId: p.id, qty: Number(String(v[`qty_${i}`] || '').replace(',', '.')), unitId: v[`unit_${i}`] || null })).filter(x => x.qty > 0);
+            const lines = items.map((p, i) => ({ productId: p.id, qty: num(v[`qty_${i}`]), unitId: v[`unit_${i}`] || null })).filter(x => x.qty > 0);
             if (!lines.length) throw new Error(t('Type the quantity.'));
-            const unitName = (p, uid) => (unitsOf(p).find(u => (u.unitId || '') === (uid || '')) || {}).name || '';
             const list = lines.map(l => { const p = items.find(x => x.id === l.productId); return `${p.name} ${fmt.qty(l.qty)} ${unitName(p, l.unitId)}`; }).join(', ');
             const where = dir === 'IN' ? `${t('into')} ${placeLabel(place, locs)}` : v.to === 'OUT' ? `${t('out of')} ${placeLabel(place, locs)}${v.destination ? ' → ' + v.destination : ''}` : `${placeLabel(place, locs)} → ${placeLabel(v.to, locs)}`;
             if (!(await M().sure(`${dir === 'IN' ? t('Stock in') : t('Stock out')}: ${list} · ${where}?`))) return;
@@ -108,7 +118,9 @@ async function stockMoveForm({ place, locs, items, dir, onDone, loader }) {
             if (v.loaderPhone) setLastLoader(v.loaderPhone);
             ui.toast(dir === 'IN' ? `${t('Stock in')} ${s.number}` : `${s.number} ${t('saved')}`);
             await onDone();
-            if (dir === 'OUT' || !single) M().showSlip(stockSlip(s, { loader: loader || adda }), v.loaderPhone || '');
+            // going out: the slip is the point (driver / loader takes it); coming in: asked
+            if (dir === 'OUT') M().showSlip(stockSlip(s, { loader: loader || adda }), v.loaderPhone || '');
+            else await offerSlip(s);
         },
     });
 }
@@ -171,38 +183,63 @@ async function productActions(id, onDone) {
 }
 
 // ═════════════════════════ Godown Management ═════════════════════════
+// "Update many": every product gets a quantity box (− / +). Search, type 2, 3, 4 for the items that came (or go out),
+// then Update at the bottom: stock in is saved as ONE entry and its slip (only those items) is offered for WhatsApp /
+// print; stock out opens the dispatch form with those items filled in (where to, driver's mobile).
 HP.page('/m/stock', {
     title: 'Godowns', mobile: true, perm: ['inventory.add', 'inventory.edit'],
     async render(el, params, query) {
         let locs = (await api.get('/api/stock/locations')).filter(l => l.active !== false);
         const godowns = () => locs.filter(l => l.kind === 'GODOWN');
         let place = query.at && (query.at === 'ALL' || query.at === SHOP || locs.some(l => l.id === query.at)) ? query.at : (godowns().some(g => g.id === lastPlace()) ? lastPlace() : 'ALL');
-        let data, q = '', filter = query.filter === 'LOW' || query.filter === 'OUT' ? query.filter : 'ALL', batch = null; // batch: { productId: true } while choosing items to dispatch
+        let data, q = '', filter = query.filter === 'LOW' || query.filter === 'OUT' ? query.filter : 'ALL';
+        let bulk = null; // while "Update many" is on: { dir: 'IN' | 'OUT', items: { productId: { qty, unitId } } } — kept across searches
         let everything = false; // a godown lists what is kept there; "Show all products" lists the rest too
         const load = async () => { data = await api.get('/api/stock/at', { at: place }); };
         await load();
         const isOut = p => p.stock <= 0, isLow = p => !isOut(p) && p.reorderLevel > 0 && p.stock <= p.reorderLevel;
         const breakdown = p => Object.entries(p.byPlace || {}).filter(([, v]) => v).map(([k, v]) => `${placeLabel(k || SHOP, locs)} ${fmt.qty(v)}`).join(' · ');
+        const product = id => data.products.find(p => p.id === id);
+        // the items with a quantity typed, in the order they were typed
+        const chosen = () => (bulk ? Object.entries(bulk.items).map(([id, x]) => ({ p: product(id), qty: num(x.qty), unitId: x.unitId || '' })).filter(x => x.p && !x.p.serial && x.qty > 0) : []);
+        const row = p => {
+            const tone = isOut(p) ? 'bad' : isLow(p) ? 'warn' : '';
+            return html`<div class="flex items-center gap-3 px-4 py-3">
+                <button type="button" class="min-w-0 flex-1 text-start" data-prod="${p.id}"><div class="truncate font-medium">${p.name}</div><div class="truncate text-xs text-muted">${place === 'ALL' ? breakdown(p) || t('No stock anywhere') : [p.sku || p.barcode, p.category].filter(Boolean).join(' · ') || '—'}</div></button>
+                <div class="text-end"><div class="text-lg font-bold ${tone ? 'text-' + tone : ''}">${fmt.qty(p.stock)}</div><div class="text-[11px] text-muted">${p.baseUnit || ''}</div></div>
+                ${place !== 'ALL' && !p.serial ? html`<div class="flex flex-col gap-1"><button type="button" class="btn-icon !h-8 !w-8 bg-good-soft text-good" data-in="${p.id}" aria-label="${t('Stock in')}">${icon('plus', 'w-4 h-4')}</button><button type="button" class="btn-icon !h-8 !w-8 bg-bad-soft text-bad" data-out="${p.id}" aria-label="${t('Stock out')}">${icon('minus', 'w-4 h-4')}</button></div>` : ''}</div>`;
+        };
+        // a row on the "Update many" list: name and what is here, then − [qty] + and the unit
+        const bulkRow = p => {
+            const cur = bulk.items[p.id] || {};
+            return html`<div class="flex items-center gap-2 px-4 py-2.5 ${num(cur.qty) > 0 ? 'bg-accent-soft' : ''}" data-row="${p.id}">
+                <div class="min-w-0 flex-1"><div class="line-clamp-2 text-sm font-medium leading-tight">${p.name}</div><div class="truncate text-xs text-muted">${t('Here')} ${fmt.qty(p.stock)} ${p.baseUnit || ''}</div></div>
+                ${p.serial ? html`<span class="w-28 text-end text-[11px] text-muted">${t('Serial / IMEI: use the shop computer')}</span>` : html`<div class="flex shrink-0 items-center gap-1">
+                    <button type="button" class="btn-icon !h-9 !w-9 bg-surface-2" data-step="-1" data-id="${p.id}" aria-label="${t('Less')}">${icon('minus', 'w-4 h-4')}</button>
+                    <input class="input !h-9 w-14 scroll-mb-40 !px-1 text-center text-base font-bold" inputmode="decimal" autocomplete="off" placeholder="0" value="${cur.qty || ''}" data-bq="${p.id}" aria-label="${t('Quantity')}: ${p.name}">
+                    <button type="button" class="btn-icon !h-9 !w-9 bg-surface-2" data-step="1" data-id="${p.id}" aria-label="${t('More')}">${icon('plus', 'w-4 h-4')}</button>
+                    ${unitsOf(p).length > 1 ? html`<select class="input !h-9 w-16 !px-1 text-xs" data-bu="${p.id}" aria-label="${t('Unit')}">${unitOptions(p, cur.unitId)}</select>` : html`<span class="w-16 truncate text-[11px] text-muted">${p.baseUnit || ''}</span>`}</div>`}</div>`;
+        };
         const drawList = () => {
             const s = q.toLowerCase();
             let rows = data.products.filter(p => (!s || [p.name, p.sku, p.barcode, p.category].some(x => String(x || '').toLowerCase().includes(s))) && (filter === 'ALL' || (filter === 'LOW' ? isLow(p) || isOut(p) : isOut(p))));
-            const hidden = place !== 'ALL' && !everything && !s ? rows.filter(p => !p.stock).length : 0;
+            // a godown lists what is kept there; "Update many" lists every product (new goods may not be here yet)
+            const hidden = place !== 'ALL' && !everything && !bulk && !s ? rows.filter(p => !p.stock).length : 0;
             if (hidden) rows = rows.filter(p => p.stock);
             if (place !== 'ALL') rows = [...rows].sort((a, b) => (b.stock !== 0) - (a.stock !== 0) || a.name.localeCompare(b.name)); // what is here first
-            M().longList(el.querySelector('[data-list]'), rows, p => {
-                const tone = isOut(p) ? 'bad' : isLow(p) ? 'warn' : '';
-                return html`<div class="flex items-center gap-3 px-4 py-3">${batch ? html`<input type="checkbox" class="check h-5 w-5" data-pick="${p.id}" ${batch[p.id] ? raw('checked') : ''} aria-label="${p.name}">` : ''}
-                    <button type="button" class="min-w-0 flex-1 text-start" data-prod="${p.id}"><div class="truncate font-medium">${p.name}</div><div class="truncate text-xs text-muted">${place === 'ALL' ? breakdown(p) || t('No stock anywhere') : [p.sku || p.barcode, p.category].filter(Boolean).join(' · ') || '—'}</div></button>
-                    <div class="text-end"><div class="text-lg font-bold ${tone ? 'text-' + tone : ''}">${fmt.qty(p.stock)}</div><div class="text-[11px] text-muted">${p.baseUnit || ''}</div></div>
-                    ${place !== 'ALL' && !batch && !p.serial ? html`<div class="flex flex-col gap-1"><button type="button" class="btn-icon !h-8 !w-8 bg-good-soft text-good" data-in="${p.id}" aria-label="${t('Stock in')}">${icon('plus', 'w-4 h-4')}</button><button type="button" class="btn-icon !h-8 !w-8 bg-bad-soft text-bad" data-out="${p.id}" aria-label="${t('Stock out')}">${icon('minus', 'w-4 h-4')}</button></div>` : ''}</div>`;
-            }, { none: M().empty(data.products.length ? (hidden ? 'Nothing is kept here yet. Use "Add stock".' : 'Nothing matches.') : 'No products yet. Use "Add Godown Stock" on the home screen.') });
+            M().longList(el.querySelector('[data-list]'), rows, bulk ? bulkRow : row, { none: M().empty(data.products.length ? (hidden ? 'Nothing is kept here yet. Use "Add stock".' : 'Nothing matches.') : 'No products yet. Use "Add Godown Stock" on the home screen.') });
             if (hidden) el.querySelector('[data-list]').insertAdjacentHTML('beforeend', String(html`<button type="button" class="btn btn-ghost mt-2 w-full justify-center" data-everything>${t('Show all products')} (${hidden} ${t('not here')})</button>`));
             drawBar();
         };
-        // the dispatch bar at the bottom (ticking a product only updates this, the list keeps its place)
+        // the Update bar at the bottom (typing a quantity only updates this; the list keeps its place and the keyboard)
         const drawBar = () => {
-            const bar = el.querySelector('[data-batchbar]');
-            if (bar) { const n = Object.keys(batch || {}).length; bar.classList.toggle('hidden', !batch); bar.querySelector('[data-n]').textContent = `${n} ${t('selected')}`; bar.querySelector('[data-make]').disabled = !n; }
+            const bar = el.querySelector('[data-bulkbar]');
+            if (!bar) return;
+            bar.classList.toggle('hidden', !bulk);
+            if (!bulk) return;
+            const n = chosen().length;
+            bar.querySelector('[data-n]').textContent = n ? `${n} ${n === 1 ? t('item') : t('items')}` : t('Type quantities');
+            bar.querySelector('[data-update]').disabled = !n;
         };
         const draw = () => {
             const loc = locs.find(l => l.id === place);
@@ -214,36 +251,93 @@ HP.page('/m/stock', {
                   ${loc.phone ? html`<a class="btn-icon !h-9 !w-9" href="tel:${String(loc.phone).replace(/[^\d+]/g, '')}" aria-label="${t('Call')}">${icon('smartphone')}</a>` : ''}<button type="button" class="btn-icon !h-9 !w-9" data-editplace aria-label="${t('Edit')}">${icon('edit')}</button></div>` : ''}
               <div class="mt-3 grid grid-cols-3 gap-2">${M().stat('Items', String(data.products.filter(p => p.stock).length))}${M().stat('Low', String(data.products.filter(isLow).length), 'warn')}${M().stat('Value', fmt.short ? fmt.short(value) : fmt.money(value))}</div>
               <div class="mt-3 grid grid-cols-3 gap-2">
-                <a href="/m/stock/add${place !== 'ALL' ? '?at=' + place : ''}" data-link class="btn btn-primary h-11 justify-center">${icon('plus')}${t('Add stock')}</a>
-                <button type="button" class="btn btn-outline h-11 justify-center" data-batch ${place === 'ALL' ? raw('disabled') : ''}>${icon('truck')}${t('Dispatch')}</button>
-                <button type="button" class="btn btn-outline h-11 justify-center" data-history>${icon('receipt')}${t('Slips')}</button></div>
+                <a href="/m/stock/add${place !== 'ALL' ? '?at=' + place : ''}" data-link class="btn btn-primary h-11 justify-center px-2">${icon('plus')}${t('Add stock')}</a>
+                <button type="button" class="btn ${bulk ? 'btn-primary' : 'btn-outline'} h-11 justify-center px-2" data-bulk>${icon('layers')}${t('Update many')}</button>
+                <button type="button" class="btn btn-outline h-11 justify-center px-2" data-history>${icon('receipt')}${t('Slips')}</button></div>
+              ${bulk ? html`<p class="mt-3 rounded-xl bg-accent-soft px-3 py-2 text-xs text-accent">${t('Search, type the quantity of each item, then tap Update at the bottom. Only these items go on the slip.')}</p>` : ''}
               <div class="mt-3">${M().seg2('filter', [['ALL', 'All'], ['LOW', 'Low stock'], ['OUT', 'Out of stock']], filter)}</div>
               <div class="mt-3 flex gap-2"><input class="input h-11 flex-1" type="search" placeholder="${t('Search name, code or category')}" data-q value="${q}" autocomplete="off">
                 ${HP.native && HP.native.isApp() ? html`<button type="button" class="btn btn-outline h-11" data-cam aria-label="${t('Scan with camera')}">${icon('camera')}</button>` : ''}</div>
               <div class="mt-3" data-list></div>
-              <div class="sticky bottom-0 -mx-4 mt-3 hidden border-t border-line bg-surface/95 px-4 py-3 backdrop-blur" data-batchbar><div class="flex items-center gap-2"><span class="flex-1 text-sm font-semibold" data-n></span>
-                <button type="button" class="btn btn-outline" data-cancelbatch>${t('Cancel')}</button><button type="button" class="btn btn-primary" data-make>${icon('truck')}${t('Make dispatch slip')}</button></div></div>`);
+              <div class="sticky bottom-0 -mx-4 mt-3 hidden border-t border-line bg-surface/95 px-4 pb-3 pt-2 backdrop-blur" data-bulkbar>
+                ${M().seg2('bulkdir', [['IN', 'Stock in'], ['OUT', 'Stock out']], bulk ? bulk.dir : 'IN')}
+                <div class="mt-2 flex items-center gap-2"><span class="flex-1 text-sm font-semibold" data-n></span>
+                  <button type="button" class="btn btn-outline h-11" data-cancelbulk>${t('Cancel')}</button><button type="button" class="btn btn-primary h-11 px-6" data-update>${icon('check')}${t('Update')}</button></div></div>`);
             drawList();
         };
         const reload = async () => { await load(); draw(); };
         draw();
-        const setPlace = async v => { place = v; batch = null; if (v !== 'ALL' && v !== SHOP) setLastPlace(v); history.replaceState(history.state, '', '/m/stock?at=' + v); await reload(); };
+        // typed quantities are lost only after asking
+        const dropBulk = async () => {
+            const n = chosen().length;
+            if (n && !(await M().sure(`${t('Clear the quantities typed for')} ${n} ${n === 1 ? t('item') : t('items')}?`, { ok: t('Clear'), danger: true }))) return false;
+            bulk = null;
+            return true;
+        };
+        // switching godown keeps "Update many" and its quantities (they go to the godown picked); "All" ends it
+        const setPlace = async v => {
+            if (bulk && v === 'ALL' && !(await dropBulk())) return;
+            place = v; if (v !== 'ALL' && v !== SHOP) setLastPlace(v); history.replaceState(history.state, '', '/m/stock?at=' + v); await reload();
+        };
         ui.on(el, 'click', '[data-place]', (e, b) => setPlace(b.dataset.place).catch(ui.fail));
         ui.on(el, 'click', '[data-newplace]', () => placeForm('GODOWN', null, async l => { locs.push(l); await setPlace(l.id); }));
-        ui.on(el, 'click', '[data-editplace]', () => placeForm('GODOWN', locs.find(l => l.id === place), async l => { locs = locs.map(x => (x.id === l.id ? l : x)); draw(); }, async l => { locs = locs.filter(x => x.id !== l.id); await setPlace('ALL'); }));
+        ui.on(el, 'click', '[data-editplace]', () => placeForm('GODOWN', locs.find(l => l.id === place), async l => { locs = locs.map(x => (x.id === l.id ? l : x)); draw(); }, async l => { locs = locs.filter(x => x.id !== l.id); bulk = null; await setPlace('ALL'); }));
         ui.on(el, 'click', '[data-seg2="filter"] [data-v]', (e, b) => { filter = b.dataset.v; draw(); });
         ui.on(el, 'input', '[data-q]', (e, i) => { q = i.value; drawList(); });
         ui.on(el, 'click', '[data-cam]', async () => { try { const code = await HP.native.scan(); if (code) { q = code; el.querySelector('[data-q]').value = code; drawList(); } } catch (err) { ui.fail(err); } });
-        const product = id => data.products.find(p => p.id === id);
         ui.on(el, 'click', '[data-in]', (e, b) => stockMoveForm({ place, locs, items: [product(b.dataset.in)], dir: 'IN', onDone: reload }));
         ui.on(el, 'click', '[data-out]', (e, b) => stockMoveForm({ place, locs, items: [product(b.dataset.out)], dir: 'OUT', onDone: reload }));
-        ui.on(el, 'click', '[data-batch]', () => { batch = {}; drawList(); ui.toast(t('Tick the products going out, then "Make dispatch slip".'), 'info'); });
-        ui.on(el, 'click', '[data-cancelbatch]', () => { batch = null; drawList(); });
-        ui.on(el, 'change', '[data-pick]', (e, c) => { if (c.checked) batch[c.dataset.pick] = true; else delete batch[c.dataset.pick]; drawBar(); });
-        ui.on(el, 'click', '[data-make]', () => { const items = Object.keys(batch || {}).map(product).filter(Boolean); if (items.length) stockMoveForm({ place, locs, items, dir: 'OUT', onDone: async () => { batch = null; await reload(); } }); });
         ui.on(el, 'click', '[data-history]', () => slipHistory(place, locs, reload));
         ui.on(el, 'click', '[data-everything]', () => { everything = true; drawList(); });
-        ui.on(el, 'click', '[data-prod]', (e, b) => { if (!batch) productActions(b.dataset.prod, reload); });
+        ui.on(el, 'click', '[data-prod]', (e, b) => productActions(b.dataset.prod, reload));
+
+        // ── Update many ──
+        ui.on(el, 'click', '[data-bulk]', () => {
+            if (bulk) return;
+            if (place === 'ALL') return ui.toast(t('First pick the place: Shop counter or a godown (at the top).'), 'info');
+            bulk = { dir: 'IN', items: {} };
+            draw();
+        });
+        ui.on(el, 'click', '[data-cancelbulk]', async () => { if (await dropBulk()) draw(); });
+        const setQty = (id, value) => {
+            bulk.items[id] = { ...(bulk.items[id] || {}), qty: value };
+            const r = el.querySelector(`[data-row="${id}"]`);
+            if (r) r.classList.toggle('bg-accent-soft', num(value) > 0);
+            drawBar();
+        };
+        ui.on(el, 'input', '[data-bq]', (e, i) => { if (bulk) setQty(i.dataset.bq, i.value); });
+        ui.on(el, 'click', '[data-step]', (e, b) => {
+            const inp = el.querySelector(`[data-bq="${b.dataset.id}"]`);
+            if (!bulk || !inp) return;
+            const v = Math.max(0, Math.round(((num(inp.value) || 0) + Number(b.dataset.step)) * 1000) / 1000);
+            inp.value = v ? String(v) : '';
+            setQty(b.dataset.id, inp.value);
+        });
+        ui.on(el, 'change', '[data-bu]', (e, s) => { if (bulk) { bulk.items[s.dataset.bu] = { ...(bulk.items[s.dataset.bu] || {}), unitId: s.value }; drawBar(); } });
+        ui.on(el, 'click', '[data-seg2="bulkdir"] [data-v]', (e, b) => {
+            if (!bulk) return;
+            bulk.dir = b.dataset.v;
+            for (const x of b.parentElement.querySelectorAll('[data-v]')) { const on = x === b; x.classList.toggle('bg-surface', on); x.classList.toggle('shadow-sm', on); x.classList.toggle('text-ink', on); x.classList.toggle('text-muted', !on); }
+        });
+        ui.on(el, 'click', '[data-update]', async (e, btn) => {
+            const list = chosen();
+            if (!bulk || !list.length) return ui.toast(t('Type the quantity of at least one item.'), 'error');
+            // going out: the dispatch form asks where to and the driver's mobile, then makes the slip
+            if (bulk.dir === 'OUT') return stockMoveForm({ place, locs, items: list.map(x => ({ ...x.p, qty: x.qty, unitId: x.unitId })), dir: 'OUT', onDone: async () => { bulk = null; await reload(); } });
+            const words = list.map(x => `${x.p.name} ${fmt.qty(x.qty)} ${unitName(x.p, x.unitId)}`.trim()).join(', ');
+            if (!(await M().sure(`${t('Stock in')} → ${placeLabel(place, locs)} · ${list.length} ${list.length === 1 ? t('item') : t('items')}: ${words}?`))) return;
+            const items = list.map(x => ({ productId: x.p.id, qty: x.qty, unitId: x.unitId || null }));
+            const sig = JSON.stringify([place, items]);
+            if (bulk.sig !== sig) { bulk.sig = sig; bulk.clientId = uuid(); } // tapped again after a lost answer: not saved twice
+            btn.disabled = true;
+            let s;
+            try { s = await api.post('/api/stock/slips', { kind: 'IN', locationId: place === SHOP ? null : place, items, clientId: bulk.clientId }); }
+            catch (err) { btn.disabled = false; return ui.fail(err); }
+            bulk = null;
+            ui.toast(`${t('Stock in')} ${s.number}: ${s.items.length} ${s.items.length === 1 ? t('item') : t('items')}`);
+            try { await reload(); } catch (err) { ui.fail(err); }
+            await offerSlip(s);
+        });
     },
 });
 
@@ -271,7 +365,10 @@ HP.page('/m/stock/add', {
         locs = locs.filter(l => l.active !== false && l.kind === 'GODOWN');
         let place = query.at && (query.at === SHOP || locs.some(l => l.id === query.at)) ? query.at : locs.some(l => l.id === lastPlace()) ? lastPlace() : locs[0] ? locs[0].id : SHOP;
         let data = await api.get('/api/stock/at', { at: place });
-        let picked = null, added = 0;
+        let picked = null;
+        let run = []; // what was added in a row here (Save & Add Next): one slip of all of it at the end
+        // one slip of the run: its items together, numbered first – last
+        const runSlip = () => ({ ...run[run.length - 1], number: run.length > 1 ? `${run[0].number} – ${run[run.length - 1].number}` : run[0].number, items: run.flatMap(s => s.items), sender: "", biltyNo: "", note: "" });
         const draw = () => {
             ui.mount(el, html`<div class="label">${t('Godown')}</div>
               <div class="thin-scroll -mx-4 flex gap-2 overflow-x-auto px-4 pb-1">${[...locs.map(l => [l.id, l.name]), [SHOP, t('Shop counter')]].map(([v, l]) => html`<button type="button" class="chip shrink-0 normal-case ${v === place ? 'chip-on' : ''}" data-place="${v}">${l}</button>`)}
@@ -286,7 +383,7 @@ HP.page('/m/stock/add', {
                   <div class="mt-3 grid grid-cols-12 gap-3">${ui.field({ label: 'SKU / barcode', name: 'sku', half: true })}${ui.field({ label: 'Purchase rate', name: 'cost', money: true, half: true, attr: { inputmode: 'decimal' } })}
                     ${ui.field({ label: 'Sale price', name: 'retailPrice', money: true, half: true, attr: { inputmode: 'decimal' } })}${ui.field({ label: 'Note', name: 'note', half: true })}</div></details>
                 <div class="grid grid-cols-2 gap-2"><button type="button" class="btn btn-outline h-12 justify-center" data-save="next">${icon('plus')}${t('Save & Add Next')}</button><button type="button" class="btn btn-primary h-12 justify-center" data-save="done">${icon('check')}${t('Save')}</button></div>
-                ${added ? html`<p class="text-center text-xs text-muted">${added} ${t('added in a row')}</p>` : ''}</form>`);
+                ${run.length ? html`<div class="flex items-center gap-2 rounded-xl bg-good-soft px-3 py-2 text-sm text-good"><span class="flex-1">${run.length} ${t('added in a row')}: ${run.map(s => s.items[0] ? s.items[0].name : '').join(', ')}</span><button type="button" class="btn btn-outline btn-sm shrink-0" data-runslip>${icon('receipt')}${t('Slip')}</button></div>` : ''}</form>`);
             const f = el.querySelector('[data-form]');
             const unit = f.querySelector('[data-unit]');
             const info = f.querySelector('[data-pinfo]');
@@ -302,7 +399,9 @@ HP.page('/m/stock/add', {
             });
         };
         draw();
-        const setPlace = async v => { place = v; if (v !== SHOP) setLastPlace(v); data = await api.get('/api/stock/at', { at: place }); picked = null; draw(); };
+        // another godown starts a new run (its slip is for one place)
+        const setPlace = async v => { place = v; if (v !== SHOP) setLastPlace(v); data = await api.get('/api/stock/at', { at: place }); picked = null; run = []; draw(); };
+        ui.on(el, 'click', '[data-runslip]', () => { if (run.length) M().showSlip(stockSlip(runSlip()), ''); });
         ui.on(el, 'click', '[data-place]', (e, b) => setPlace(b.dataset.place).catch(ui.fail));
         ui.on(el, 'click', '[data-newplace]', () => placeForm('GODOWN', null, async l => { locs.push(l); await setPlace(l.id); }));
         ui.on(el, 'click', '[data-save]', async (e, btn) => {
@@ -322,8 +421,9 @@ HP.page('/m/stock/add', {
                 const r = await api.post('/api/stock/quick-add', body);
                 const line = r.slip.items[0];
                 ui.toast(`${r.product.name}: +${fmt.qty(line.qty)} ${line.unitName || ''} → ${placeLabel(place, locs)} (${t('now')} ${fmt.qty(line.left)})`);
-                added++;
-                if (btn.dataset.save === 'done') return M().go('/m/stock?at=' + place);
+                if (!run.some(x => x.id === r.slip.id)) run.push(r.slip);
+                // Save: to the godown screen, then "Make the slip?" with everything added in this run
+                if (btn.dataset.save === 'done') { const all = runSlip(); run = []; await M().go('/m/stock?at=' + place); return offerSlip(all); }
                 data = await api.get('/api/stock/at', { at: place }); picked = null; draw();
             } catch (err) { ui.fail(err); btn.disabled = false; }
         });
