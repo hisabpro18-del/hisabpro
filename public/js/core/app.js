@@ -32,20 +32,22 @@
             <div><label class="label" for="password">${t('Password')}</label><div class="relative"><input id="password" type="password" class="input h-11 bg-white/60 pe-10" placeholder="••••••••" autocomplete="current-password">
               <button type="button" class="absolute inset-y-0 end-3 flex items-center text-muted" data-eye aria-label="Show password">${icon('eye')}</button></div></div>
             <div data-err class="${message ? '' : 'hidden'} rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">${message || ''}</div>
-            <button type="submit" class="btn btn-primary btn-lg w-full" data-go disabled>${t('Sign In')}</button>
+            <button type="submit" class="btn btn-primary btn-lg w-full" data-go>${t('Sign In')}</button>
           </form>`));
         const root = app();
         bindThemeButtons(root);
         const f = root.querySelector('[data-login]'), em = root.querySelector('#email'), pw = root.querySelector('#password'), go = root.querySelector('[data-go]'), err = root.querySelector('[data-err]');
-        const check = () => { go.disabled = !(em.value.trim() && pw.value); };
-        em.addEventListener('input', check); pw.addEventListener('input', check);
+        // The button is never greyed out waiting for typing: a phone's password manager (Android app) fills the boxes
+        // without any typing event, and a greyed-out button then did nothing. The boxes are checked when it is pressed.
         root.querySelector('[data-eye]').addEventListener('click', () => { pw.type = pw.type === 'password' ? 'text' : 'password'; });
         f.addEventListener('submit', async e => {
             e.preventDefault();
-            if (go.disabled) return;
+            if (go.disabled) return; // a sign-in is already on its way
+            const email = em.value.trim(), password = pw.value;
+            if (!email || !password) { err.textContent = t('Enter your email and password.'); err.classList.remove('hidden'); (email ? pw : em).focus(); return; }
             go.disabled = true; err.classList.add('hidden');
             try {
-                const r = await api.post('/api/auth/login', { email: em.value.trim(), password: pw.value });
+                const r = await api.post('/api/auth/login', { email, password });
                 api.setToken(r.token);
                 localStorage.removeItem('hp.adminToken');
                 await start();
