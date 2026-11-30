@@ -9,6 +9,7 @@ const { audit } = require('../audit');
 const ledger = require('../services/ledger');
 const treasury = require('../services/treasury');
 const numbering = require('../services/numbering');
+const K = require('../services/khata');
 const settings = require('../services/settings');
 const dates = require('../lib/dates');
 const { listParties } = require('./parties');
@@ -173,7 +174,7 @@ router.post('/transfers', MANAGE, async (req, res) => {
 });
 
 // ───────────────────────── payments in / out ─────────────────────────
-const METHODS = ['CASH', 'BANK', 'CARD', 'WALLET'];
+const METHODS = ['CASH', 'BANK', 'CARD', 'WALLET', 'CHEQUE']; // CHEQUE: paid / received now through the bank (no clearing step)
 
 // customers and vendors with balances, for the payment / cheque forms
 router.get('/parties', MANAGE, async (req, res) => {
@@ -216,21 +217,68 @@ router.post('/payments', MANAGE, async (req, res) => {
         party = await prisma.party.findFirst({ where: { id: String(b.partyId), tenantId: t, deletedAt: null } });
         if (!party) throw new HttpError(400, 'That customer / vendor was not found.');
     }
-    const pay = await withTx(t, async tx => {
-        const accountId = await treasury.accountFor(tx, t, method, str(b.accountId, 60) || null);
-        const number = await numbering.number(tx, t, direction === 'IN' ? 'paymentIn' : 'paymentOut', direction === 'IN' ? 'REC-' : 'PAY-');
-        const p = await tx.payment.create({ data: {
-            tenantId: t, number, date: at, direction, partyId: party ? party.id : null, partyName: party ? party.name : '', amount: B(amount), method, accountId, reference, note, userId: req.user.id,
-        } });
-        // money in from a party lowers what they owe us (credit); money out to a party lowers what we owe them (debit)
-        if (party) await ledger.post(tx, { tenantId: t, partyId: party.id, type: direction === 'IN' ? 'PAYMENT_IN' : 'PAYMENT_OUT', ...(direction === 'IN' ? { credit: amount } : { debit: amount }), refId: p.id, refNo: number, note: note || reference || (direction === 'IN' ? 'Payment received' : 'Payment made'), date: at });
-        await treasury.post(tx, { tenantId: t, accountId, type: direction === 'IN' ? 'PAYMENT_IN' : 'PAYMENT_OUT', amount: direction === 'IN' ? amount : -amount, partyId: party ? party.id : null, refId: p.id, refNo: number, note: [party ? party.name : direction === 'IN' ? 'Other income' : 'Other payout', reference, note].filter(Boolean).join(' — '), date: at });
-        return p;
-    });
+    const pay = await withTx(t, tx => writePayment(tx, t, { direction, party, amount, method, accountId: str(b.accountId, 60) || null, reference, note, at, userId: req.user.id }));
     const { balanceBefore, balance } = await balancesAt(t, party, pay.id);
     await audit(req, { action: direction === 'IN' ? 'finance.payment_in' : 'finance.payment_out', summary: `${direction === 'IN' ? 'Payment in' : 'Payment out'} ${pay.number}: ${rs(amount)} ${direction === 'IN' ? 'from' : 'to'} ${party ? `"${party.name}"` : '(no party)'} by ${method.toLowerCase()}` });
     const acc = await prisma.account.findFirst({ where: { id: pay.accountId, tenantId: t }, select: { name: true } });
     res.json({ id: pay.id, number: pay.number, amount, direction, method, partyId: pay.partyId, partyName: pay.partyName, partyType: party ? party.type : '', partyPhone: party ? party.phone : '', accountId: pay.accountId, accountName: acc ? acc.name : '', reference, note, date: pay.date, balanceBefore, balance });
+});
+
+// one payment with its khata entry (when it has a party) and its cash / bank entry; number: kept when editing
+async function writePayment(tx, t, { direction, party, amount, method, accountId, reference, note, at, userId, number }) {
+    const acc = await treasury.accountFor(tx, t, method, accountId);
+    number = number || await numbering.number(tx, t, direction === 'IN' ? 'paymentIn' : 'paymentOut', direction === 'IN' ? 'REC-' : 'PAY-');
+    const p = await tx.payment.create({ data: {
+        tenantId: t, number, date: at, direction, partyId: party ? party.id : null, partyName: party ? party.name : '', amount: B(amount), method, accountId: acc, reference, note, userId,
+    } });
+    // money in from a party lowers what they owe us (credit); money out to a party lowers what we owe them (debit)
+    if (party) await ledger.post(tx, { tenantId: t, partyId: party.id, type: direction === 'IN' ? 'PAYMENT_IN' : 'PAYMENT_OUT', ...(direction === 'IN' ? { credit: amount } : { debit: amount }), refId: p.id, refNo: number, note: note || reference || (direction === 'IN' ? 'Payment received' : 'Payment made'), date: at });
+    await treasury.post(tx, { tenantId: t, accountId: acc, type: direction === 'IN' ? 'PAYMENT_IN' : 'PAYMENT_OUT', amount: direction === 'IN' ? amount : -amount, partyId: party ? party.id : null, refId: p.id, refNo: number, note: [party ? party.name : direction === 'IN' ? 'Other income' : 'Other payout', reference, note].filter(Boolean).join(' — '), date: at });
+    return p;
+}
+// a payment and its own khata / account entries marked deleted (never another document's entries sharing the refId)
+async function voidPayment(tx, t, p, now = new Date()) {
+    await tx.payment.update({ where: { id: p.id }, data: { deletedAt: now } });
+    const mine = { tenantId: t, refId: p.id, refNo: p.number, deletedAt: null, type: { in: ['PAYMENT_IN', 'PAYMENT_OUT'] } };
+    await tx.ledgerEntry.updateMany({ where: mine, data: { deletedAt: now } });
+    await tx.accountTxn.updateMany({ where: mine, data: { deletedAt: now } });
+}
+
+// edit a payment (phone app): the old one is undone (its khata and account entries too) and the corrected one written
+// with the same number, in one transaction. Balances are sums, so every later running balance follows by itself.
+router.put('/payments/:id', MANAGE, async (req, res) => {
+    const t = req.user.tenantId;
+    const old = await prisma.payment.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null } });
+    if (!old) throw new HttpError(404, 'Payment not found.');
+    const b = req.body || {};
+    const amount = paisa(b.amount === undefined ? N(old.amount) : b.amount, 'Amount');
+    if (!amount) throw new HttpError(400, 'Enter the amount.');
+    const method = oneOf(String(b.method || old.method).toUpperCase(), METHODS, 'Method');
+    const reference = b.reference === undefined ? old.reference : str(b.reference, 120);
+    const note = b.note === undefined ? old.note : str(b.note, 500);
+    // the same day as before keeps the payment's exact time (its place in the khata history and running balances)
+    const at = b.date && String(b.date) !== dates.ymd(old.date, await tzOf(t)) ? await when(t, b.date) : old.date;
+    const party = old.partyId ? await prisma.party.findFirst({ where: { id: old.partyId, tenantId: t } }) : null;
+    // the same account unless the method or the account was changed
+    const accountId = b.accountId !== undefined ? str(b.accountId, 60) || null : method === old.method ? old.accountId : null;
+    const pay = await withTx(t, async tx => {
+        const again = await tx.payment.findFirst({ where: { id: old.id, deletedAt: null } });
+        if (!again) throw new HttpError(409, 'This payment was just changed or deleted. Open it again.');
+        const oldEntry = await tx.ledgerEntry.findFirst({ where: { tenantId: t, refId: old.id, refNo: old.number, deletedAt: null, type: { in: ['PAYMENT_IN', 'PAYMENT_OUT'] } }, select: { createdAt: true } });
+        await voidPayment(tx, t, old);
+        // an account deleted since the payment: the method's default account takes it
+        const acc = accountId && !(await tx.account.findFirst({ where: { id: accountId, tenantId: t, deletedAt: null }, select: { id: true } })) && b.accountId === undefined ? null : accountId;
+        const p = await writePayment(tx, t, { direction: old.direction, party, amount, method, accountId: acc, reference, note, at, userId: req.user.id, number: old.number });
+        // the corrected khata entry keeps the old "made at" time: vendor pay-by dates are settled by payments made after them
+        if (oldEntry) await tx.ledgerEntry.updateMany({ where: { tenantId: t, refId: p.id, deletedAt: null, type: { in: ['PAYMENT_IN', 'PAYMENT_OUT'] } }, data: { createdAt: oldEntry.createdAt } });
+        if (tx.attachment) await tx.attachment.updateMany({ where: { tenantId: t, refId: old.id, deletedAt: null }, data: { refId: p.id } });
+        return p;
+    });
+    if (party && party.type === 'CUSTOMER') await K.settlePromises(t, party.id).catch(() => {});
+    await audit(req, { action: 'finance.payment_edit', summary: `Payment ${old.number} changed: ${rs(N(old.amount))} → ${rs(amount)}${method !== old.method ? `, ${old.method.toLowerCase()} → ${method.toLowerCase()}` : ''}` });
+    const { balanceBefore, balance } = await balancesAt(t, party, pay.id);
+    const acc = await prisma.account.findFirst({ where: { id: pay.accountId, tenantId: t }, select: { name: true } });
+    res.json({ id: pay.id, number: pay.number, amount, direction: pay.direction, method, partyId: pay.partyId, partyName: pay.partyName, partyType: party ? party.type : '', partyPhone: party ? party.phone : '', accountId: pay.accountId, accountName: acc ? acc.name : '', reference, note, date: pay.date, balanceBefore, balance });
 });
 
 // the party's running balance just before and just after a payment's own khata entry (customer = they owe us, vendor =
@@ -261,11 +309,8 @@ router.delete('/payments/:id', MANAGE, async (req, res) => {
     if (!p) throw new HttpError(404, 'Payment not found.');
     const now = new Date();
     await withTx(t, async tx => {
-        await tx.payment.update({ where: { id: p.id }, data: { deletedAt: now } });
-        // only the entries a payment makes (never another document's entries that happen to share the refId)
-        const mine = { tenantId: t, refId: p.id, refNo: p.number, deletedAt: null, type: { in: ['PAYMENT_IN', 'PAYMENT_OUT'] } };
-        await tx.ledgerEntry.updateMany({ where: mine, data: { deletedAt: now } });
-        await tx.accountTxn.updateMany({ where: mine, data: { deletedAt: now } });
+        await voidPayment(tx, t, p, now);
+        if (tx.attachment) await tx.attachment.deleteMany({ where: { tenantId: t, refId: p.id } }); // photos go for good (space freed)
     });
     await audit(req, { action: 'finance.payment_delete', summary: `Payment ${p.number} (${rs(N(p.amount))} ${p.direction === 'IN' ? 'from' : 'to'} ${p.partyName ? `"${p.partyName}"` : 'no party'}) deleted; its khata and account entries were reversed` });
     res.json({ ok: true });

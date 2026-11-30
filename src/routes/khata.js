@@ -118,7 +118,7 @@ router.post('/receive', RECEIVE, async (req, res) => {
     const party = await customer(t, b.partyId);
     const amount = paisa(b.amount, 'Amount');
     if (!amount) throw new HttpError(400, 'Enter the amount received.');
-    const method = oneOf(String(b.method || 'CASH').toUpperCase(), ['CASH', 'BANK', 'CARD', 'WALLET'], 'Method');
+    const method = oneOf(String(b.method || 'CASH').toUpperCase(), ['CASH', 'BANK', 'CARD', 'WALLET', 'CHEQUE'], 'Method');
     const p = await withTx(t, async tx => {
         const pay = await K.receive(tx, { tenantId: t, party, amount, method, accountId: str(b.accountId, 60) || null, note: str(b.note, 200), userId: req.user.id });
         await K.settlePromises(t, party.id, tx);
@@ -133,7 +133,7 @@ router.post('/receive', RECEIVE, async (req, res) => {
         const body = sms.fill(m.language === 'en' ? m.thanksEn : m.thanksUr, { name: party.name, shop: company.name || req.tenant.name, amount: K.ltr(K.rs(amount)), balance: K.ltr(K.rs(balance)), phone: company.phone ? K.ltr(company.phone) : null });
         await queueOrSend(t, { partyId: party.id, kind: 'PAYMENT_THANKS', to: party.phone, body, refId: p.id, userId: req.user.id });
     }
-    res.json({ id: p.id, number: p.number, amount, balance, date: p.date });
+    res.json({ id: p.id, number: p.number, amount, method, balanceBefore: balance + amount, balance, date: p.date });
 });
 
 // ── promises (وعدے) ──
@@ -311,16 +311,22 @@ router.post('/messaging/test', can('settings.manage'), async (req, res) => {
     res.json(r);
 });
 
-// ── amount-only khata entries (the phone app): "udhaar given" to a customer, "goods received" from a vendor ──
+// ── amount-only khata entries (the phone app): "udhaar given" to a customer, "goods received" (a bill) from a vendor,
+// "return / credit" from a vendor ──
 // They change the khata only — no stock, no cash, no sale or purchase document. Goods that are also entered as a
 // purchase on the shop computer must not be entered here as well (the vendor balance would count them twice).
-const ENTRY_KINDS = { UDHAAR: { type: 'CUSTOMER', prefix: 'UDH-', key: 'udhaar', label: 'Udhaar given' }, BILL: { type: 'VENDOR', prefix: 'BIL-', key: 'bill', label: 'Goods received' } };
-router.post('/entries', LEDGER, async (req, res) => {
-    const t = req.user.tenantId;
-    const b = req.body || {};
-    const kind = oneOf(String(b.kind || '').toUpperCase() || undefined, Object.keys(ENTRY_KINDS), 'Entry type');
-    const def = ENTRY_KINDS[kind];
-    const party = def.type === 'CUSTOMER' ? await customer(t, b.partyId) : await vendor(t, b.partyId);
+const ENTRY_KINDS = {
+    UDHAAR: { type: 'CUSTOMER', prefix: 'UDH-', key: 'udhaar', label: 'Udhaar given', side: 'debit' },
+    BILL: { type: 'VENDOR', prefix: 'BIL-', key: 'bill', label: 'Goods received', side: 'credit' },
+    // goods sent back or a credit note from the vendor: the shop owes them less (no money changes hands)
+    CREDIT: { type: 'VENDOR', prefix: 'VCR-', key: 'vcredit', label: 'Return / credit from vendor', side: 'debit' },
+};
+// photos (phone) belong to the entry: when an entry is replaced (edited), they move to the new one
+async function moveAttachments(tx, tenantId, fromId, toId) {
+    if (tx.attachment) await tx.attachment.updateMany({ where: { tenantId, refId: fromId, deletedAt: null }, data: { refId: toId } });
+}
+// the fields of an entry, checked (shared by add and edit)
+async function readEntry(t, b, def) {
     const amount = paisa(b.amount, 'Amount');
     if (!amount) throw new HttpError(400, 'Enter the amount.');
     const tz = await tzOf(t);
@@ -330,19 +336,68 @@ router.post('/entries', LEDGER, async (req, res) => {
     if (day > today) throw new HttpError(400, 'The date cannot be in the future.');
     const when = day === today ? new Date() : dates.range('custom', { from: day, to: day, tz }).from;
     const due = b.dueDate ? String(b.dueDate) : '';
-    if (due && (!dates.isDay(due) || due < today)) throw new HttpError(400, kind === 'BILL' ? 'Choose a payment date from today on.' : 'Choose a promise date from today on.');
-    const note = str(b.note, 200);
+    if (due && def.side === 'debit' && def.type === 'VENDOR') throw new HttpError(400, 'A return / credit has no payment date.');
+    if (due && (!dates.isDay(due) || due < today)) throw new HttpError(400, def.type === 'VENDOR' ? 'Choose a payment date from today on.' : 'Choose a promise date from today on.');
+    return { amount, when, due, note: str(b.note, 200), docNo: str(b.docNo, 60) };
+}
+// write one entry (and its pay-by date / promise) inside a transaction; number: keep the old one when editing
+async function writeEntry(tx, t, kind, party, v, userId, number) {
+    const def = ENTRY_KINDS[kind];
+    number = number || await numbering.number(tx, t, def.key, def.prefix);
+    const e = await ledger.post(tx, { tenantId: t, partyId: party.id, type: kind, [def.side]: v.amount, refNo: number, docNo: v.docNo, note: v.note || def.label, date: v.when });
+    let dueId = null;
+    if (v.due && kind === 'BILL') dueId = (await tx.vendorDue.create({ data: { tenantId: t, partyId: party.id, amount: BigInt(v.amount), dueDate: v.due, note: v.note || (v.docNo ? `Bill ${v.docNo}` : number), refId: e.id, createdById: userId } })).id;
+    if (v.due && kind === 'UDHAAR') dueId = (await tx.paymentPromise.create({ data: { tenantId: t, partyId: party.id, amount: BigInt(v.amount), promisedDate: v.due, note: v.note || number, refId: e.id, createdById: userId } })).id;
+    return { id: e.id, number, dueId };
+}
+// what this kind of entry does to the balance as read for the party (customer: they owe; vendor: the shop owes)
+const effect = (kind, amount) => ((ENTRY_KINDS[kind].type === 'VENDOR') === (ENTRY_KINDS[kind].side === 'credit') ? amount : -amount);
+
+router.post('/entries', LEDGER, async (req, res) => {
+    const t = req.user.tenantId;
+    const b = req.body || {};
+    const kind = oneOf(String(b.kind || '').toUpperCase() || undefined, Object.keys(ENTRY_KINDS), 'Entry type');
+    const def = ENTRY_KINDS[kind];
+    const party = def.type === 'CUSTOMER' ? await customer(t, b.partyId) : await vendor(t, b.partyId);
+    const v = await readEntry(t, b, def);
+    const out = await withTx(t, tx => writeEntry(tx, t, kind, party, v, req.user.id));
+    const balance = await ledger.balance(t, party.id, def.type === 'VENDOR');
+    await audit(req, { action: kind === 'UDHAAR' ? 'khata.udhaar' : kind === 'BILL' ? 'khata.bill' : 'khata.vendor_credit', summary: `${def.label} ${out.number}${v.docNo ? ` (bill ${v.docNo})` : ''}: ${K.rs(v.amount)} ${kind === 'UDHAAR' ? 'to' : 'from'} "${party.name}"${v.due ? `, ${kind === 'BILL' ? 'to pay' : 'promised'} by ${v.due}` : ''}; balance ${K.rs(balance)}` });
+    // the balance before this entry (the slip's "sabqa" balance) and after it
+    res.json({ ...out, kind, amount: v.amount, docNo: v.docNo, dueDate: v.due || null, note: v.note, balanceBefore: balance - effect(kind, v.amount), balance, date: v.when });
+});
+
+// edit an amount-only entry: the old one is marked deleted and a corrected one written with the same number, in one
+// transaction (balances are sums, so every later running balance follows by itself). Its photos move along.
+router.put('/entries/:id', LEDGER, async (req, res) => {
+    const t = req.user.tenantId;
+    const old = await prisma.ledgerEntry.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null } });
+    if (!old) throw new HttpError(404, 'Entry not found.');
+    const def = ENTRY_KINDS[old.type];
+    if (!def) throw new HttpError(400, 'Only "udhaar given", "goods received" and "return / credit" entries can be changed here. Correct the sale, purchase or payment instead.');
+    const party = def.type === 'CUSTOMER' ? await customer(t, old.partyId) : await vendor(t, old.partyId);
+    const b = req.body || {};
+    const v = await readEntry(t, { amount: b.amount, date: b.date, dueDate: b.dueDate, note: b.note !== undefined ? b.note : old.note === def.label ? '' : old.note, docNo: b.docNo !== undefined ? b.docNo : old.docNo }, def);
+    // the same day as before: the entry keeps its place in the history (its exact time), so every running balance and
+    // "sabqa" balance around it stays as it was
+    if (!b.date || String(b.date) === dates.ymd(old.date, await tzOf(t))) v.when = old.date;
     const out = await withTx(t, async tx => {
-        const number = await numbering.number(tx, t, def.key, def.prefix);
-        const e = await ledger.post(tx, { tenantId: t, partyId: party.id, type: kind, ...(kind === 'UDHAAR' ? { debit: amount } : { credit: amount }), refNo: number, note: note || def.label, date: when });
-        let dueId = null;
-        if (due && kind === 'BILL') dueId = (await tx.vendorDue.create({ data: { tenantId: t, partyId: party.id, amount: BigInt(amount), dueDate: due, note: note || number, refId: e.id, createdById: req.user.id } })).id;
-        if (due && kind === 'UDHAAR') dueId = (await tx.paymentPromise.create({ data: { tenantId: t, partyId: party.id, amount: BigInt(amount), promisedDate: due, note: note || number, refId: e.id, createdById: req.user.id } })).id;
-        return { id: e.id, number, dueId };
+        const again = await tx.ledgerEntry.findFirst({ where: { id: old.id, deletedAt: null } });
+        if (!again) throw new HttpError(409, 'This entry was just changed or removed. Open the khata again.');
+        await tx.ledgerEntry.update({ where: { id: old.id }, data: { deletedAt: new Date() } });
+        // its pay-by date goes too, paid or not (a PAID one would keep using up payments meant for the new date)
+        await tx.vendorDue.updateMany({ where: { tenantId: t, refId: old.id, deletedAt: null, status: { in: ['PENDING', 'PAID'] } }, data: { status: 'CANCELLED' } });
+        await tx.paymentPromise.updateMany({ where: { tenantId: t, refId: old.id, deletedAt: null, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+        const w = await writeEntry(tx, t, old.type, party, v, req.user.id, old.refNo);
+        // the corrected entry keeps the old one's "made at" time: pay-by dates are settled by entries made after them
+        await tx.ledgerEntry.update({ where: { id: w.id }, data: { createdAt: old.createdAt } });
+        await moveAttachments(tx, t, old.id, w.id);
+        return w;
     });
-    const balance = await ledger.balance(t, party.id, kind === 'BILL');
-    await audit(req, { action: kind === 'UDHAAR' ? 'khata.udhaar' : 'khata.bill', summary: `${def.label} ${out.number}: ${K.rs(amount)} ${kind === 'UDHAAR' ? 'to' : 'from'} "${party.name}"${due ? `, ${kind === 'BILL' ? 'to pay' : 'promised'} by ${due}` : ''}; balance ${K.rs(balance)}` });
-    res.json({ ...out, amount, balance, date: when });
+    const balance = await ledger.balance(t, party.id, def.type === 'VENDOR');
+    const was = N(old.debit) || N(old.credit);
+    await audit(req, { action: 'khata.entry_edit', summary: `${def.label} ${old.refNo} of "${party.name}" changed: ${K.rs(was)} → ${K.rs(v.amount)}; balance ${K.rs(balance)}` });
+    res.json({ ...out, kind: old.type, amount: v.amount, docNo: v.docNo, dueDate: v.due || null, note: v.note, balanceBefore: balance - effect(old.type, v.amount), balance, date: v.when });
 });
 
 // remove an amount-only entry made by mistake (other khata entries belong to documents and are corrected there)
@@ -350,13 +405,14 @@ router.delete('/entries/:id', LEDGER, async (req, res) => {
     const t = req.user.tenantId;
     const e = await prisma.ledgerEntry.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null } });
     if (!e) throw new HttpError(404, 'Entry not found.');
-    if (!ENTRY_KINDS[e.type]) throw new HttpError(400, 'Only "udhaar given" and "goods received" entries can be removed here. Correct the sale, purchase or payment instead.');
+    if (!ENTRY_KINDS[e.type]) throw new HttpError(400, 'Only "udhaar given", "goods received" and "return / credit" entries can be removed here. Correct the sale, purchase or payment instead.');
     const now = new Date();
     await withTx(t, async tx => {
         await tx.ledgerEntry.update({ where: { id: e.id }, data: { deletedAt: now } });
         // its pay-by date / promise goes with it (no reminders for money that was never owed)
         await tx.vendorDue.updateMany({ where: { tenantId: t, refId: e.id, deletedAt: null, status: 'PENDING' }, data: { status: 'CANCELLED' } });
         await tx.paymentPromise.updateMany({ where: { tenantId: t, refId: e.id, deletedAt: null, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+        if (tx.attachment) await tx.attachment.deleteMany({ where: { tenantId: t, refId: e.id } }); // photos go for good (space freed)
     });
     const party = await prisma.party.findFirst({ where: { id: e.partyId } });
     await audit(req, { action: 'khata.entry_delete', summary: `${ENTRY_KINDS[e.type].label} ${e.refNo} (${K.rs(N(e.debit) || N(e.credit))}) removed from "${party ? party.name : ''}"` });

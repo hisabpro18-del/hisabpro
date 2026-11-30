@@ -102,6 +102,21 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
         ok(await call('POST', '/api/auth/unlock', { password: 'Owner@12345' }, tk), 'dashboard unlock on the PC');
     });
 
+    let pcGodown, pcSlip;
+    await t.test('godowns, stock slips and bill numbers work on the PC (no photo table there)', async () => {
+        pcGodown = ok(await call('POST', '/api/stock/locations', { kind: 'GODOWN', name: 'PC Godown', city: 'Sahiwal' }, tk), 'godown');
+        pcSlip = ok(await call('POST', '/api/stock/slips', { kind: 'IN', locationId: pcGodown.id, items: [{ productId: rice, qty: 4 }] }, tk), 'slip');
+        assert.equal(pcSlip.items[0].left, 4);
+        const at = ok(await call('GET', '/api/stock/at?at=' + pcGodown.id, null, tk), 'at').products.find(p => p.id === rice);
+        assert.equal(at.stock, 4);
+        const bill = ok(await call('POST', '/api/khata/entries', { kind: 'BILL', partyId: vendor.id, amount: 1000, docNo: 'PC-77' }, tk), 'bill');
+        assert.equal(bill.docNo, 'PC-77');
+        const led = ok(await call('GET', `/api/parties/${vendor.id}/ledger`, null, tk), 'ledger on the PC');
+        assert.deepEqual(led.entries.find(e => e.docNo === 'PC-77').photos, []);
+        assert.equal((await call('GET', '/api/attachments/usage', null, tk)).status, 404); // photos live in the cloud only
+        ok(await call('DELETE', '/api/khata/entries/' + bill.id, null, tk), 'remove the test bill');
+    });
+
     await t.test('everything made on the PC reaches the cloud with the same figures', async () => {
         await waitFor(async () => (await call('GET', '/api/desktop/status')).data.pending === 0, 30000);
         const pl = (await h.get('/api/reports/profit-loss?preset=month')).data.pl;
@@ -116,8 +131,14 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
         assert.equal(settings.company.address, 'Shop 12, Main Bazar');
         // Stock & Price changes made on the PC: the price, the stock and their history
         const cloudRice = (await h.get('/api/inventory/stock-price')).data.products.find(p => p.id === rice);
-        assert.deepEqual([cloudRice.stock, cloudRice.wholesalePrice], [5, 140000]);
+        assert.deepEqual([cloudRice.stock, cloudRice.wholesalePrice], [9, 140000]); // 5 at the counter + 4 put in the PC's godown
         const hist = (await h.get('/api/inventory/stock-price/history?productId=' + rice)).data;
         assert.deepEqual(hist.map(x => x.field).sort(), ['STOCK', 'WHOLESALE']);
+        // the PC's godown, its slip and the stock in it
+        const locs = (await h.get('/api/stock/locations')).data;
+        assert.ok(locs.some(l => l.id === pcGodown.id));
+        const slip = (await h.get('/api/stock/slips/' + pcSlip.id)).data;
+        assert.equal(slip.items[0].qty, 4);
+        assert.equal((await h.get('/api/stock/at?at=' + pcGodown.id)).data.products.find(p => p.id === rice).stock, 4);
     });
 });

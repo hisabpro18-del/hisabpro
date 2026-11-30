@@ -1,6 +1,6 @@
 {
   "name": "hisabpro",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "private": true,
   "description": "HisabPro — multi-tenant POS with khata, inventory, finance and HRM; web + offline Windows desktop app with sync",
   "main": "desktop/main.js",

@@ -393,7 +393,7 @@ router.get('/bill-profit/:id', VIEW, async (req, res) => {
 router.get('/vendors', VIEW, async (req, res) => {
     const t = req.user.tenantId;
     const r = await reports.rangeFor(t, req.query);
-    const vendors = await prisma.party.findMany({ where: { tenantId: t, type: 'VENDOR', deletedAt: null }, select: { id: true, name: true, phone: true }, orderBy: { name: 'asc' } });
+    const vendors = await prisma.party.findMany({ where: { tenantId: t, type: 'VENDOR', deletedAt: null }, select: { id: true, name: true, phone: true, contactPerson: true, city: true }, orderBy: { name: 'asc' } });
     const ids = vendors.map(v => v.id);
     const [bal, sums] = ids.length ? await Promise.all([
         ledger.balances(t, { partyIds: ids, type: 'VENDOR' }),
@@ -404,10 +404,11 @@ router.get('/vendors', VIEW, async (req, res) => {
         const v = per.get(s.partyId);
         const debit = N(s._sum.debit || 0), credit = N(s._sum.credit || 0);
         if (s.type === 'PURCHASE' || s.type === 'BILL') v.purchased += credit - debit; // BILL: goods received entered on the phone (amount only)
-        else if (s.type === 'PURCHASE_RETURN') v.returned += debit - credit;
+        else if (s.type === 'PURCHASE_RETURN' || s.type === 'CREDIT') v.returned += debit - credit; // CREDIT: return / credit entered on the phone
         else if (s.type === 'PAYMENT_OUT' || s.type === 'CHEQUE') v.paid += debit - credit;
+        else if (s.type === 'PAYMENT_IN') v.paid -= credit - debit; // money the vendor gave back (refund of an advance)
     }
-    const rows = vendors.map(v => ({ id: v.id, name: v.name, phone: v.phone, ...per.get(v.id), balance: bal[v.id] || 0 }))
+    const rows = vendors.map(v => ({ id: v.id, name: v.name, phone: v.phone, contactPerson: v.contactPerson, city: v.city, ...per.get(v.id), balance: bal[v.id] || 0 }))
         .filter(v => v.purchased || v.returned || v.paid || v.balance)
         .sort((a, b) => b.balance - a.balance || b.purchased - a.purchased);
     const sum = k => rows.reduce((a, v) => a + v[k], 0);
@@ -416,6 +417,108 @@ router.get('/vendors', VIEW, async (req, res) => {
         totals: { purchased: sum('purchased'), returned: sum('returned'), paid: sum('paid'), payable: rows.reduce((a, v) => a + Math.max(0, v.balance), 0), advance: rows.reduce((a, v) => a + Math.max(0, -v.balance), 0), vendors: rows.length },
         vendors: rows,
     });
+});
+
+// ── phone app reports ──
+
+// All customers / all vendors over a period: opening balance, what went out and came in, closing balance, today's
+// balance, the last payment and the next promise / pay-by date. Customer: out = udhaar / sales (debit), in = money
+// received / returns (credit), balance = they owe. Vendor: out = bills / purchases (credit), in = paid / returns
+// (debit), balance = the shop owes.
+router.get('/parties', VIEW, async (req, res) => {
+    const t = req.user.tenantId;
+    const type = String(req.query.type || '').toUpperCase() === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
+    const vendor = type === 'VENDOR';
+    const r = await reports.rangeFor(t, req.query);
+    const parties = await prisma.party.findMany({ where: { tenantId: t, type, deletedAt: null }, orderBy: { name: 'asc' } });
+    const ids = parties.map(p => p.id);
+    if (!ids.length) return res.json({ range: rangeView(r), type, rows: [], totals: { opening: 0, out: 0, in: 0, closing: 0, receivable: 0, advance: 0, balance: 0 } });
+    const base = { tenantId: t, deletedAt: null, partyId: { in: ids } };
+    const [before, during, all, lastPay, open] = await Promise.all([
+        prisma.ledgerEntry.groupBy({ by: ['partyId'], where: { ...base, date: { lt: r.from } }, _sum: { debit: true, credit: true } }),
+        prisma.ledgerEntry.groupBy({ by: ['partyId'], where: { ...base, date: within(r) }, _sum: { debit: true, credit: true } }),
+        prisma.ledgerEntry.groupBy({ by: ['partyId'], where: base, _sum: { debit: true, credit: true } }),
+        prisma.ledgerEntry.groupBy({ by: ['partyId'], where: { ...base, type: { in: vendor ? ['PAYMENT_OUT', 'CHEQUE'] : ['PAYMENT_IN', 'CHEQUE'] } }, _max: { date: true } }),
+        vendor ? prisma.vendorDue.findMany({ where: { tenantId: t, deletedAt: null, status: 'PENDING', partyId: { in: ids } }, orderBy: { dueDate: 'asc' } })
+            : prisma.paymentPromise.findMany({ where: { tenantId: t, deletedAt: null, status: 'PENDING', partyId: { in: ids } }, orderBy: { promisedDate: 'asc' } }),
+    ]);
+    const net = row => (row ? (vendor ? N(row._sum.credit) - N(row._sum.debit) : N(row._sum.debit) - N(row._sum.credit)) : 0);
+    const of = (list, id) => list.find(x => x.partyId === id);
+    const rows = parties.map(p => {
+        const d = of(during, p.id), opening = net(of(before, p.id));
+        const out = d ? N(vendor ? d._sum.credit : d._sum.debit) : 0, inn = d ? N(vendor ? d._sum.debit : d._sum.credit) : 0;
+        const next = open.find(x => x.partyId === p.id);
+        const lp = of(lastPay, p.id);
+        return {
+            id: p.id, name: p.name, contactPerson: p.contactPerson, phone: p.phone, city: p.city,
+            opening, out, in: inn, closing: opening + out - inn, balance: net(of(all, p.id)),
+            lastPaymentAt: lp ? lp._max.date : null, nextDate: next ? (vendor ? next.dueDate : next.promisedDate) : null, nextAmount: next ? N(next.amount) : 0,
+        };
+    }).filter(x => x.opening || x.out || x.in || x.balance);
+    const sum = k => rows.reduce((a, x) => a + x[k], 0);
+    res.json({
+        range: rangeView(r), type, rows,
+        totals: { opening: sum('opening'), out: sum('out'), in: sum('in'), closing: sum('closing'), balance: sum('balance'),
+            receivable: rows.reduce((a, x) => a + Math.max(0, x.balance), 0), advance: rows.reduce((a, x) => a + Math.max(0, -x.balance), 0) },
+    });
+});
+
+// All payments in and out over a period (customers, vendors and others), with cash vs online and photo markers
+router.get('/payments', VIEW, async (req, res) => {
+    const t = req.user.tenantId;
+    const r = await reports.rangeFor(t, req.query);
+    const where = { tenantId: t, deletedAt: null, date: within(r) };
+    if (['IN', 'OUT'].includes(req.query.direction)) where.direction = req.query.direction;
+    if (req.query.mode === 'CASH') where.method = 'CASH';
+    else if (req.query.mode === 'ONLINE') where.method = { not: 'CASH' };
+    const list = await prisma.payment.findMany({ where, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }], take: 3000 });
+    const pids = [...new Set(list.map(p => p.partyId).filter(Boolean))];
+    const [parties, photos, all] = await Promise.all([
+        pids.length ? prisma.party.findMany({ where: { tenantId: t, id: { in: pids } }, select: { id: true, type: true } }) : [],
+        prisma.attachment && list.length ? prisma.attachment.findMany({ where: { tenantId: t, deletedAt: null, refId: { in: list.map(p => p.id) } }, select: { id: true, refId: true, kind: true } }) : [],
+        // the totals count every payment of the period, not only the listed ones
+        prisma.payment.groupBy({ by: ['direction', 'method'], where: { tenantId: t, deletedAt: null, date: within(r) }, _sum: { amount: true } }),
+    ]);
+    const typeOf = Object.fromEntries(parties.map(p => [p.id, p.type]));
+    const tot = { cashIn: 0, onlineIn: 0, cashOut: 0, onlineOut: 0 };
+    for (const g of all) tot[`${g.method === 'CASH' ? 'cash' : 'online'}${g.direction === 'IN' ? 'In' : 'Out'}`] += N(g._sum.amount);
+    res.json({
+        range: rangeView(r),
+        totals: { ...tot, in: tot.cashIn + tot.onlineIn, out: tot.cashOut + tot.onlineOut, net: tot.cashIn + tot.onlineIn - tot.cashOut - tot.onlineOut },
+        rows: list.map(p => ({ id: p.id, number: p.number, date: p.date, direction: p.direction, partyId: p.partyId, partyName: p.partyName, partyType: p.partyId ? typeOf[p.partyId] || '' : '',
+            method: p.method, mode: p.method === 'CASH' ? 'CASH' : 'ONLINE', amount: N(p.amount), reference: p.reference, note: p.note, photos: photos.filter(a => a.refId === p.id).map(a => ({ id: a.id, kind: a.kind })) })),
+    });
+});
+
+// Godown-wise stock: for every place (godowns, addas and the shop counter) and product, the stock at the start of the
+// period, what came in, what went out, and the stock now. ?at=<locationId> | SHOP | ALL
+router.get('/location-stock', VIEW, async (req, res) => {
+    const t = req.user.tenantId;
+    const r = await reports.rangeFor(t, req.query);
+    const at = String(req.query.at || 'ALL');
+    const locs = await prisma.location.findMany({ where: { tenantId: t, deletedAt: null }, orderBy: [{ kind: 'asc' }, { name: 'asc' }] });
+    if (at !== 'ALL' && at !== 'SHOP' && !locs.some(l => l.id === at)) throw new HttpError(400, 'That godown / adda was not found.');
+    const where = { tenantId: t, deletedAt: null, ...(at === 'ALL' ? {} : { locationId: at === 'SHOP' ? null : at }) };
+    const [before, inn, out, now, products] = await Promise.all([
+        prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where: { ...where, date: { lt: r.from } }, _sum: { qty: true } }),
+        prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where: { ...where, date: within(r), qty: { gt: 0 } }, _sum: { qty: true } }),
+        prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where: { ...where, date: within(r), qty: { lt: 0 } }, _sum: { qty: true } }),
+        prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where, _sum: { qty: true } }),
+        prisma.product.findMany({ where: { tenantId: t, deletedAt: null, type: { notIn: ['SERVICE', 'VARIANT'] } }, select: { id: true, name: true, reorderLevel: true, baseUnitId: true } }),
+    ]);
+    const units = Object.fromEntries((await prisma.unit.findMany({ where: { tenantId: t }, select: { id: true, shortCode: true } })).map(u => [u.id, u.shortCode]));
+    const key = (p, l) => `${p}|${l || ''}`;
+    const m = new Map();
+    const add = (rows, field, sign = 1) => { for (const x of rows) { const k = key(x.productId, x.locationId); const row = m.get(k) || { productId: x.productId, locationId: x.locationId || null, opening: 0, in: 0, out: 0, current: 0 }; row[field] = Calc.q3(row[field] + sign * (x._sum.qty || 0)); m.set(k, row); } };
+    add(before, 'opening'); add(inn, 'in'); add(out, 'out', -1); add(now, 'current');
+    const prod = Object.fromEntries(products.map(p => [p.id, p]));
+    const placeName = id => (id ? (locs.find(l => l.id === id) || {}).name || '—' : 'Shop counter');
+    // the shop counter is listed only when asked for, or for products that are kept in godowns too
+    const rows = [...m.values()].filter(x => prod[x.productId] && (x.opening || x.in || x.out || x.current)).map(x => {
+        const p = prod[x.productId];
+        return { ...x, name: p.name, unit: units[p.baseUnitId] || '', place: placeName(x.locationId), status: x.current <= 0 ? 'OUT' : p.reorderLevel > 0 && x.current <= p.reorderLevel ? 'LOW' : 'OK' };
+    }).filter(x => at !== 'ALL' || x.locationId).sort((a, b) => a.place.localeCompare(b.place) || a.name.localeCompare(b.name));
+    res.json({ range: rangeView(r), at, locations: locs.map(l => ({ id: l.id, kind: l.kind, name: l.name, address: l.address, city: l.city })), rows });
 });
 
 module.exports = { router, mount: '/api/reports' };

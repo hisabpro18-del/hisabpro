@@ -11,13 +11,13 @@ const BOTH = [
     'Payment', 'ExpenseCategory', 'Expense', 'Cheque', 'CapitalTxn', 'Tax',
     'Employee', 'Shift', 'Attendance', 'LeaveRequest', 'Payslip', 'Advance', 'JobPosting', 'Candidate',
     'Appraisal', 'Disciplinary', 'AssetAssignment',
-    'PaymentPromise', 'MessageLog', 'DayClose', 'VendorDue', 'StockPriceLog',
+    'PaymentPromise', 'MessageLog', 'DayClose', 'VendorDue', 'StockPriceLog', 'Location', 'StockSlip',
 ];
 // PULL: only the server changes them (the super admin manages users and the client); PCs receive them
 const PULL_ONLY = ['Tenant', 'User'];
 // PUSH: PCs send them up but never receive them back
 const PUSH_ONLY = ['AuditLog'];
-// never synced: Device, ChangeLog, Counter, Secret
+// never synced: Device, ChangeLog, Counter, Secret, Attachment (phone photos stay on the server)
 
 const SYNCED = [...PULL_ONLY, ...BOTH, ...PUSH_ONLY];
 const PULLABLE = new Set([...PULL_ONLY, ...BOTH]);

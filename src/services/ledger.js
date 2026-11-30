@@ -2,9 +2,9 @@
 const { prisma } = require('../db');
 const { B, N } = require('../lib/money');
 
-function post(tx, { tenantId, partyId, type, debit = 0, credit = 0, refId = null, refNo = '', note = '', date = new Date() }) {
+function post(tx, { tenantId, partyId, type, debit = 0, credit = 0, refId = null, refNo = '', docNo = '', note = '', date = new Date() }) {
     if (!partyId || (!debit && !credit)) return null;
-    return tx.ledgerEntry.create({ data: { tenantId, partyId, type, debit: B(debit), credit: B(credit), refId, refNo, note, date } });
+    return tx.ledgerEntry.create({ data: { tenantId, partyId, type, debit: B(debit), credit: B(credit), refId, refNo, ...(docNo ? { docNo } : {}), note, date } });
 }
 
 // { partyId: balance in paisa } — for customers positive = receivable, for vendors positive = payable
@@ -36,7 +36,7 @@ async function statement(tenantId, party, db = prisma) {
     return rows.map(r => {
         const d = N(r.debit), c = N(r.credit);
         run += vendor ? c - d : d - c;
-        return { id: r.id, date: r.date, type: r.type, refId: r.refId, refNo: r.refNo, note: r.note, debit: d, credit: c, balance: run };
+        return { id: r.id, date: r.date, type: r.type, refId: r.refId, refNo: r.refNo, docNo: r.docNo || '', note: r.note, debit: d, credit: c, balance: run };
     });
 }
 

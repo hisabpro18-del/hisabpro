@@ -9,7 +9,7 @@ const { execSync } = require('child_process');
 const { PUSHABLE } = require('../src/sync/registry');
 
 const root = path.join(__dirname, '..');
-const SERVER_ONLY = ['Device', 'ChangeLog', 'Secret'];
+const SERVER_ONLY = ['Device', 'ChangeLog', 'Secret', 'Attachment'];
 let s = fs.readFileSync(path.join(root, 'prisma', 'schema.prisma'), 'utf8');
 
 s = s.replace(/generator client \{[\s\S]*?\}/, `generator client {

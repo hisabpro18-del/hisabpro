@@ -488,10 +488,11 @@ const logRows = (tx, rows) => (rows.length ? tx.stockPriceLog.createMany({ data:
 
 router.get('/stock-price', COSTS, async (req, res) => {
     const t = req.user.tenantId;
-    const [list, maps, levels, vendors] = await Promise.all([
+    const [list, maps, levels, counter, vendors] = await Promise.all([
         prisma.product.findMany({ where: { tenantId: t, deletedAt: null, type: { not: 'VARIANT' } }, orderBy: { name: 'asc' } }),
         namesMaps(t),
         stock.levels(t),
+        stock.levelsAt(t, null), // the shop counter only: the rest is in godowns / addas (phone app)
         prisma.party.findMany({ where: { tenantId: t, type: 'VENDOR', deletedAt: null }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
     ]);
     res.json({
@@ -501,6 +502,7 @@ router.get('/stock-price', COSTS, async (req, res) => {
             brandId: p.brandId, brand: p.brandId && maps.brands[p.brandId] ? maps.brands[p.brandId].name : '',
             baseUnit: p.baseUnitId && maps.units[p.baseUnitId] ? maps.units[p.baseUnitId].shortCode : '',
             stock: p.type === 'SERVICE' ? null : levels[p.id] || 0,
+            elsewhere: p.type === 'SERVICE' ? 0 : Calc.q3((levels[p.id] || 0) - (counter[p.id] || 0)), // part of the stock kept in godowns / addas
             retailPrice: N(p.retailPrice), wholesalePrice: p.wholesalePrice === null ? null : N(p.wholesalePrice), cost: N(p.cost), updatedAt: p.updatedAt,
         })),
         vendors,

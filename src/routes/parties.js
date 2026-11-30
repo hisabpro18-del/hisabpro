@@ -86,10 +86,14 @@ async function openingOf(tenantId, party, db = prisma) {
     const rows = await db.ledgerEntry.findMany({ where: { tenantId, partyId: party.id, type: 'OPENING', deletedAt: null } });
     return rows.reduce((s, r) => s + (party.type === 'VENDOR' ? N(r.credit) - N(r.debit) : N(r.debit) - N(r.credit)), 0);
 }
-const postOpening = (tx, tenantId, party, amount) => ledger.post(tx, {
-    tenantId, partyId: party.id, type: 'OPENING', refId: party.id, refNo: 'Opening balance', note: 'Opening balance',
-    ...(party.type === 'VENDOR' ? { credit: amount } : { debit: amount }), date: party.createdAt,
-});
+// amount > 0: the customer owes the shop / the shop owes the vendor. amount < 0: an advance (the other way round).
+const postOpening = (tx, tenantId, party, amount) => {
+    const owed = amount > 0, abs = Math.abs(amount);
+    const side = (party.type === 'VENDOR') === owed ? { credit: abs } : { debit: abs };
+    return ledger.post(tx, { tenantId, partyId: party.id, type: 'OPENING', refId: party.id, refNo: 'Opening balance', note: owed ? 'Opening balance' : 'Opening advance', ...side, date: party.createdAt });
+};
+// the opening balance as sent: a number of paisa, negative for an advance
+const openingIn = (v, label) => paisa(v, label, { allowNegative: true });
 
 // ── customers / vendors from a spreadsheet (core/importer.js), with their old balances ──
 // A balance becomes the opening khata entry (customers: what they owe you; vendors: what you owe them; a minus amount is
@@ -172,14 +176,14 @@ router.post('/', CREATE, async (req, res) => {
     const type = typeOf(b.type) || 'CUSTOMER';
     const full = Perms.has(req.user, 'parties.manage'); // a cashier's quick-add cannot set balances or limits
     const data = readParty(b, type, full);
-    const opening = full ? paisa(b.openingBalance, type === 'VENDOR' ? 'Opening payable' : 'Opening receivable') : 0;
+    const opening = full ? openingIn(b.openingBalance, type === 'VENDOR' ? 'Opening payable' : 'Opening receivable') : 0;
     await assertNameFree(t, type, data.name);
     const party = await withTx(t, async tx => {
         const p = await tx.party.create({ data: { ...data, tenantId: t, type } });
         if (opening) await postOpening(tx, t, p, opening);
         return p;
     });
-    await audit(req, { action: 'parties.create', summary: `${label(type)} "${party.name}" added${opening ? ` with opening ${type === 'VENDOR' ? 'payable' : 'receivable'} ${rs(opening)}` : ''}` });
+    await audit(req, { action: 'parties.create', summary: `${label(type)} "${party.name}" added${opening ? ` with opening ${opening < 0 ? 'advance' : type === 'VENDOR' ? 'payable' : 'receivable'} ${rs(Math.abs(opening))}` : ''}` });
     res.json(view(party, opening));
 });
 
@@ -191,7 +195,7 @@ router.put('/:id', MANAGE, async (req, res) => {
     if (cur.type === 'VENDOR') delete data.creditLimit;
     await assertNameFree(t, cur.type, data.name, cur.id);
     const before = await openingOf(t, cur);
-    const opening = req.body && req.body.openingBalance !== undefined ? paisa(req.body.openingBalance, 'Opening balance') : before;
+    const opening = req.body && req.body.openingBalance !== undefined ? openingIn(req.body.openingBalance, 'Opening balance') : before;
     await withTx(t, async tx => {
         await tx.party.update({ where: { id: cur.id }, data });
         if (opening !== before) {
@@ -227,6 +231,18 @@ router.get('/:id/ledger', MANAGE, async (req, res) => {
     const t = req.user.tenantId;
     const p = await findParty(t, req.params.id);
     const entries = await ledger.statement(t, p);
+    // how each payment was made (cash / bank / wallet / cheque) and which entries have photos (phone app)
+    const refIds = [...new Set(entries.map(e => e.refId).filter(Boolean))];
+    const [pays, photos] = await Promise.all([
+        refIds.length ? prisma.payment.findMany({ where: { tenantId: t, id: { in: refIds } }, select: { id: true, method: true, reference: true, accountId: true } }) : [],
+        prisma.attachment ? prisma.attachment.findMany({ where: { tenantId: t, deletedAt: null, refId: { in: [...refIds, ...entries.map(e => e.id)] } }, select: { id: true, refId: true, kind: true } }) : [],
+    ]);
+    const payOf = Object.fromEntries(pays.map(x => [x.id, x]));
+    for (const e of entries) {
+        const pay = e.refId && payOf[e.refId];
+        if (pay) { e.method = pay.method; e.reference = pay.reference; e.paymentId = pay.id; }
+        e.photos = photos.filter(a => a.refId === e.id || (e.refId && a.refId === e.refId)).map(a => ({ id: a.id, kind: a.kind }));
+    }
     const totals = entries.reduce((s, e) => ({ debit: s.debit + e.debit, credit: s.credit + e.credit }), { debit: 0, credit: 0 });
     res.json({ party: view(p, entries.length ? entries[entries.length - 1].balance : 0), entries, totals, balance: entries.length ? entries[entries.length - 1].balance : 0 });
 });

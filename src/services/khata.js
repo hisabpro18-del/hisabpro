@@ -55,7 +55,8 @@ async function settlePromises(tenantId, partyId, db = prisma) {
 // payments to the vendor recorded after `since`. A payment made at the counter together with a purchase (the same
 // moment) belongs to that purchase; paying a purchase later (Purchases → Pay) does count.
 async function vendorPaidSince(tenantId, partyId, since, db = prisma) {
-    const rows = await db.ledgerEntry.findMany({ where: { tenantId, partyId, deletedAt: null, type: { in: ['PAYMENT_OUT', 'CHEQUE'] }, debit: { gt: 0 }, createdAt: { gte: since } }, select: { debit: true, refId: true, createdAt: true } });
+    // a return / credit from the vendor (phone app) lowers what is owed just like a payment
+    const rows = await db.ledgerEntry.findMany({ where: { tenantId, partyId, deletedAt: null, type: { in: ['PAYMENT_OUT', 'CHEQUE', 'CREDIT'] }, debit: { gt: 0 }, createdAt: { gte: since } }, select: { debit: true, refId: true, createdAt: true } });
     const refs = [...new Set(rows.map(r => r.refId).filter(Boolean))];
     const purchases = refs.length ? await db.ledgerEntry.findMany({ where: { tenantId, partyId, deletedAt: null, type: 'PURCHASE', refId: { in: refs } }, select: { refId: true, createdAt: true } }) : [];
     const madeAt = new Map(purchases.map(p => [p.refId, p.createdAt.getTime()]));

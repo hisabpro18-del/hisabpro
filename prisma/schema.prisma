@@ -282,7 +282,8 @@ model StockMovement {
   tenantId  String
   productId String
   qty       Float // + in / − out, base units
-  type      String // OPENING | PURCHASE | SALE | SALE_RETURN | PURCHASE_RETURN | ADJUSTMENT
+  type      String // OPENING | PURCHASE | SALE | SALE_RETURN | PURCHASE_RETURN | ADJUSTMENT | STOCK_IN | STOCK_OUT | TRANSFER
+  locationId String? // the godown / transport adda the goods are at (Location); null = the shop counter
   unitCost  BigInt    @default(0) // paisa per base unit (valuation of this movement)
   refId     String?
   refNo     String    @default("")
@@ -295,6 +296,71 @@ model StockMovement {
 
   @@index([tenantId, productId])
   @@index([tenantId, date])
+  @@index([tenantId, locationId])
+}
+
+// Where stock is kept besides the shop counter (phone app): godowns and transport stations (addas, cargo terminals).
+// Their stock is part of the shop's total stock: Σ StockMovement of the location. Moving goods between places changes
+// no total; goods arriving or leaving the business do.
+model Location {
+  id        String    @id @default(uuid())
+  tenantId  String
+  kind      String    @default("GODOWN") // GODOWN | ADDA
+  name      String
+  address   String    @default("") // location / area / street
+  city      String    @default("")
+  contact   String    @default("") // storekeeper / contact person
+  phone     String    @default("")
+  notes     String    @default("")
+  active    Boolean   @default(true)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @default(now())
+  deletedAt DateTime?
+
+  @@index([tenantId, kind])
+}
+
+// A stock slip (phone app): goods into a godown / adda, goods out of it (dispatch / loader slip) or moved between places.
+// Its lines are the StockMovement rows with refId = the slip's id.
+model StockSlip {
+  id           String    @id @default(uuid())
+  tenantId     String
+  number       String
+  kind         String // IN | OUT | TRANSFER
+  locationId   String? // where the goods came in or went out (null = shop counter)
+  toLocationId String? // TRANSFER: where they went (null = shop counter)
+  destination  String    @default("") // OUT: who / where it went (customer, driver …)
+  sender       String    @default("") // IN at an adda: sender city / vendor reference
+  biltyNo      String    @default("")
+  note         String    @default("")
+  date         DateTime  @default(now())
+  userId       String?
+  userName     String    @default("")
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @default(now())
+  deletedAt    DateTime?
+
+  @@index([tenantId, date])
+  @@index([tenantId, locationId])
+}
+
+// Photos attached on the phone (bill image, bank slip, bilty): a small JPEG (the phone shrinks it first), kept on the
+// server only (never synced to the shop PCs) and limited per shop to fit the database plan.
+model Attachment {
+  id        String    @id @default(uuid())
+  tenantId  String
+  kind      String // BILL | SLIP | BILTY
+  refType   String // LEDGER (khata entry) | PAYMENT | STOCK_SLIP
+  refId     String
+  mime      String    @default("image/jpeg")
+  data      Bytes
+  bytes     Int
+  userId    String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @default(now())
+  deletedAt DateTime?
+
+  @@index([tenantId, refId])
 }
 
 // ───────────────────────────── parties & ledgers ─────────────────────────────
@@ -335,6 +401,7 @@ model LedgerEntry {
   credit    BigInt    @default(0)
   refId     String?
   refNo     String    @default("")
+  docNo     String    @default("") // the vendor's own bill / invoice no (phone app "New bill")
   note      String    @default("")
   createdAt DateTime  @default(now())
   updatedAt DateTime  @default(now())

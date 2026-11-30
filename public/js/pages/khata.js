@@ -149,6 +149,8 @@ function promiseDialog(party, onDone, existing) {
             form.addEventListener('click', e => { const b = e.target.closest('[data-days]'); if (!b) return; const dt = new Date(Date.parse(today + 'T00:00:00Z') + Number(b.dataset.days) * 86400000); form.querySelector('[name=promisedDate]').value = dt.toISOString().slice(0, 10); });
         },
         async onSubmit(v, d) {
+            // the phone app asks before every save (the shop owner's rule there)
+            if (HP.mobile && HP.mobile.on() && !(await ui.confirm({ title: t('Are you sure?'), message: `${existing ? t('Change this promise to') : t('Save the promise')}: ${fmt.money(v.amount || (existing && existing.amount) || 0)} ${t('by')} ${fmt.date(v.promisedDate)} · ${party.name}?`, ok: t('Yes, save') }))) return;
             if (existing) await api.patch('/api/khata/promises/' + existing.id, v); else await api.post('/api/khata/promises', { ...v, partyId: party.id });
             d.close(); ui.toast('Promise saved'); onDone && onDone();
         },
