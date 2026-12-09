@@ -14,11 +14,17 @@ const DEFAULTS = {
         // thermal print text: thin, with the product names bold (boldText: every line bold instead) and its size in px.
         // (New names: 1.0.6 saved thermalBold / thermalSize as all-bold 13 px, which shops did not want.)
         boldText: false, textSize: 12,
+        // thin text printed a little darker (each letter outlined by a hair; product names and other bold lines left as they
+        // are), for printers whose thin letters come out faint or broken (shop's ask, 2026-12-09)
+        darkText: false,
         showShopName: true, // off when the logo already shows the name (only hidden while a logo is printed)
         logoSize: 'M', // logo on thermal receipts: S | M | L
         // thermal bill items: CLASSIC = name on its own line, "qty | rate  amount" under it; COLUMNS = Item | Qty | Rate | Amount
         // in one row, the whole name on one line (smaller letters when long), the shop name close under the logo
         itemLayout: 'CLASSIC',
+        // A4 bills (A4 paper, or Print A4 from a thermal shop): MODERN = brand colour band; CLASSIC = black and white like a
+        // distributor's bill (CTN | Pcs, discount per line, totals and the amount in words at the foot of the page)
+        a4Layout: 'MODERN',
     },
     numbering: {
         invoicePrefix: 'INV-', purchasePrefix: 'PUR-',

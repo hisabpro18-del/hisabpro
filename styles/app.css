@@ -142,11 +142,18 @@ body { @apply bg-canvas text-ink font-sans antialiased; font-size: 14px; }
 .receipt.w80 { width: 72mm; }
 .receipt.a4 { width: 100%; max-width: 190mm; font-family: var(--font-sans); font-size: 12px; }
 .receipt hr { border: 0; border-top: 1px dashed #000; margin: 6px 0; }
-/* Thermal bill layout "Columns" (Receipt & POS): solid black lines, the totals' amounts semi-bold, nothing greyed */
+/* Thermal print text "Thin but darker": every letter outlined by a hair of black, so thin strokes print 2 dots wide on a
+   203-dpi head instead of a faint 1; bold lines (product names, totals) get a little too, so they still stand out */
+.receipt.dark { -webkit-text-stroke: 0.35px #000; }
+.receipt.dark b, .receipt.dark strong, .receipt.dark th, .receipt.dark [style*="font-weight:700"], .receipt.dark [style*="font-weight: 700"] { -webkit-text-stroke: 0.3px #000; }
+/* Thermal bill layout "Columns" (Receipt & POS): solid black lines, amounts bold, nothing greyed */
 .receipt.cols { -webkit-print-color-adjust: exact; print-color-adjust: exact; line-height: 1.3; }
 .receipt.cols hr { border-top-style: solid; margin: 5px 0; }
 .receipt.cols td { color: #000; padding-left: 0; padding-right: 0; }
-.receipt.cols .tot td:last-child { font-weight: 600; }
+.receipt.cols .tot td:last-child { font-weight: 700; } /* the totals' amounts in bold, the rest thin */
+/* A4 invoice layout "Classic": printed, the totals sit at the foot of the page (a long bill simply runs on) */
+.receipt.a4.classic { -webkit-print-color-adjust: exact; print-color-adjust: exact; line-height: 1.35; }
+@media print { .receipt.a4.classic { min-height: 282mm; display: flex; flex-direction: column; } .receipt.a4.classic.pg-a5 { min-height: 194mm; } }
 
 /* scrollbar */
 .thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }

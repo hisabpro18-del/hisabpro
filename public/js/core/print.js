@@ -31,6 +31,7 @@
         const brand = r.brandColor || '#4f46e5';
         const font = a4 ? `font-family:${r.font || 'Inter'}, Arial, sans-serif;` : '';
 
+        if (a4 && r.a4Layout === 'CLASSIC') return a4Classic(sale, opts, { r, c, n, m, shopName, items });
         if (a4) {
             return html`<div class="receipt a4" style="${font}">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;border-top:6px solid ${brand};padding-top:12px">
@@ -51,7 +52,7 @@
         // (the thermal receipt prints one QR code: the WhatsApp one when the shop has a WhatsApp number, else Scan & Pay)
         const size = thermalSize(r);
         const cols = r.itemLayout === 'COLUMNS'; // Receipt & POS → Thermal bill layout
-        return html`<div class="receipt ${width}${cols ? ' cols' : ''}" style="padding:4px;${thermalStyle(r)}${cols ? `;font-family:${COLS_FONT}` : ''}">
+        return html`<div class="receipt ${width}${cols ? ' cols' : ''}${r.darkText === true && r.boldText !== true ? ' dark' : ''}" style="padding:4px;${thermalStyle(r)}${cols ? `;font-family:${COLS_FONT}` : ''}">
             ${r.showLogo && c.logo ? thermalLogo(c.logo, r, cols) : ''}
             ${nameLine(r, c, shopName, size)}
             ${c.address ? html`<div style="text-align:center">${c.address}</div>` : ''}${c.phone ? html`<div style="text-align:center">Tel: ${c.phone}</div>` : ''}${r.showTaxId && c.taxId ? html`<div style="text-align:center">NTN: ${c.taxId}</div>` : ''}
@@ -62,7 +63,7 @@
             <div style="display:flex;justify-content:space-between"><span>Time</span><span>${HP.fmt.time(sale.date || new Date())}</span></div>
             ${r.showCustomer ? html`<div style="display:flex;justify-content:space-between"><span>Customer</span><span>${sale.customerName || 'Walk-in Customer'}</span></div>` : ''}
             ${opts.copyLabel ? html`<div style="text-align:center">${opts.copyLabel}</div>` : ''}
-            ${cols ? html`<hr>${itemColumns(items, m, size, width)}` : html`<hr><div style="display:flex;justify-content:space-between;font-weight:700"><span>Qty | Rate</span><span>Amount</span></div><hr>
+            ${cols ? html`<hr>${itemColumns(items, m, size, width, r.boldText === true)}` : html`<hr><div style="display:flex;justify-content:space-between;font-weight:700"><span>Qty | Rate</span><span>Amount</span></div><hr>
             ${items.map((i, k) => html`<div style="font-weight:700;font-size:${size + 1}px;margin-top:3px">${k + 1}. ${i.name}${i.serial ? html` <span style="font-size:${size}px">(S/N ${i.serial})</span>` : ''}</div><div style="display:flex;justify-content:space-between;padding-left:10px"><span>${HP.fmt.qty(i.qty)}${i.unitName ? ' ' + i.unitName : ''} | ${m(i.price)}</span><span>${m(i.total)}</span></div>`)}`}
             <hr><div style="display:flex;justify-content:space-between"><span>Total Item: ${items.length}</span><span>Total Qty: ${HP.fmt.qty(totalQty)}</span></div><hr>
             <table class="tot" style="width:100%">${totalsRows(sale, m, savings, r)}</table>
@@ -155,36 +156,33 @@
     const thermalStyle = r => `font-size:${thermalSize(r)}px;font-weight:${r.boldText === true ? 700 : 400}`;
     const shopA4 = r => r.paper === 'A4' || r.paper === 'STANDARD';
 
-    // ── Thermal bill layout "Columns": Item | Qty | Rate | Amount in one row ──
-    // Every product name prints whole on one line (never cut, never "…"). The numbers take only the room their longest value
-    // needs; the name gets the rest, and a name longer than that is printed in smaller letters (down to 2 px under the slip's
-    // size: 10 px on a 12 px slip). A name that would need even smaller letters gets a line of its own across the slip, its
-    // numbers on the line under it.
+    // ── Thermal bill layout "Columns" ──
+    // Every product the same way, so a customer can read each one: its name on a line of its own in thin letters (never cut,
+    // never "…"; a long name gets smaller letters, down to 2 px under the slip's size, before it would wrap), and under it
+    // Qty | Rate | Amount in columns that line up down the bill, only the amount in bold (shop owner's ask, 2026-12-09:
+    // bold names took the room and mixed the bill up; thin names, bold amounts and totals).
     const COLS_FONT = 'Arial, Helvetica, sans-serif'; // narrower than the classic monospace, so more of a name fits
     let measurer = null;
     const textW = (s, font) => { if (!measurer) measurer = document.createElement('canvas').getContext('2d'); measurer.font = font; return measurer.measureText(String(s)).width; };
-    function itemColumns(items, m, size, width) {
+    function itemColumns(items, m, size, width, boldAll) {
         const room = (width === 'w58' ? 54 : 72) * 96 / 25.4 - 8; // the slip (54 / 72 mm) less its 4 px padding each side
-        const bold = px => `700 ${px}px ${COLS_FONT}`, semi = `600 ${size}px ${COLS_FONT}`;
+        const thin = boldAll ? 700 : 400;
+        const font = (w, px = size) => `${w} ${px}px ${COLS_FONT}`;
         const qtyOf = i => `${HP.fmt.qty(i.qty)}${i.unitName ? ' ' + i.unitName : ''}`;
-        const nameOf = i => `${i.name}${i.serial ? ` (S/N ${i.serial})` : ''}`;
-        const GAP = 6, MIN = Math.max(9, size - 2); // never much smaller than the rest of the slip
-        // a money column whose every value is whole rupees leaves out the ".00" (more room for the names)
+        const nameOf = (i, k) => `${k + 1}. ${i.name}${i.serial ? ` (S/N ${i.serial})` : ''}`;
+        const GAP = 8, MIN = Math.max(9, size - 2);
+        // a money column whose every value is whole rupees leaves out the ".00"
         const money = vals => (vals.every(v => Number(v) % 100 === 0) ? v => HP.fmt.money(v, { noSym: true, whole: true }) : m);
         const mr = money(items.map(i => i.price)), ma = money(items.map(i => i.total));
-        const colW = (head, vals) => Math.ceil(Math.max(textW(head, bold(size)), ...vals.map(v => textW(v, semi)))) + GAP;
-        const wq = colW('Qty', items.map(qtyOf)), wr = colW('Rate', items.map(i => mr(i.price))), wa = colW('Amount', items.map(i => ma(i.total)));
-        const wn = room - wq - wr - wa - 1;
-        // the biggest letters (at most the slip's size) at which the name fits in w px
-        const fit = (text, w) => { const full = textW(text, bold(size)); return full <= w ? size : Math.floor(size * w / full * 10) / 10; };
-        // (name and numbers share one baseline, so a name in smaller letters still lines up with its numbers)
-        const num = (v, top) => html`<td style="text-align:right;font-weight:600;white-space:nowrap;vertical-align:baseline;padding-top:${top}px">${v}</td>`;
-        const nums = (i, top) => html`${num(qtyOf(i), top)}${num(mr(i.price), top)}${num(ma(i.total), top)}`;
-        const rows = items.map(i => {
-            const name = nameOf(i), px = fit(name, wn);
-            if (px >= MIN) return html`<tr><td style="white-space:nowrap;font-weight:700;font-size:${px}px;vertical-align:baseline;padding-top:3px">${name}</td>${nums(i, 3)}</tr>`;
-            const own = fit(name, room - 1); // its own line: as big as the whole width allows (wraps only when even 8 px is too big)
-            return html`<tr><td colspan="4" style="font-weight:700;padding-top:3px;${own >= 8 ? `white-space:nowrap;font-size:${own}px` : `font-size:${MIN}px`}">${name}</td></tr><tr><td></td>${nums(i, 0)}</tr>`;
+        const colW = (head, vals, w) => Math.ceil(Math.max(textW(head, font(700)), ...vals.map(v => textW(v, font(w))))) + GAP;
+        const wq = colW('Qty', items.map(qtyOf), thin), wr = colW('Rate', items.map(i => mr(i.price)), thin), wa = colW('Amount', items.map(i => ma(i.total)), 700);
+        // the biggest letters (at most the slip's size) at which the whole name fits on the line
+        const fit = text => { const full = textW(text, font(thin)); return full <= room - 1 ? size : Math.floor(size * (room - 1) / full * 10) / 10; };
+        const num = (v, b) => html`<td style="text-align:right;white-space:nowrap;padding-bottom:4px;${b ? 'font-weight:700' : ''}">${v}</td>`;
+        const rows = items.map((i, k) => {
+            const name = nameOf(i, k), px = fit(name);
+            return html`<tr><td colspan="4" style="padding-top:3px;${px >= MIN ? `white-space:nowrap;font-size:${px}px` : `font-size:${MIN}px`}">${name}</td></tr>
+              <tr><td></td>${num(qtyOf(i))}${num(mr(i.price))}${num(ma(i.total), true)}</tr>`;
         });
         return html`<table style="width:100%;border-collapse:collapse;table-layout:fixed"><colgroup><col><col style="width:${wq}px"><col style="width:${wr}px"><col style="width:${wa}px"></colgroup>
             <thead><tr style="font-weight:700"><td style="border-bottom:1px solid #000;padding-bottom:2px">Item</td><td style="text-align:right;border-bottom:1px solid #000">Qty</td><td style="text-align:right;border-bottom:1px solid #000">Rate</td><td style="text-align:right;border-bottom:1px solid #000">Amount</td></tr></thead>
@@ -198,6 +196,60 @@
           ${r.showSavings && savings > 0 ? row('You saved', m(savings)) : ''}
           ${r.showPrevBalance && sale.customerId && sale.customerBalance !== undefined ? html`${row('Previous Balance', m(Number(sale.customerBalance) - Number(sale.due || 0)))}${row('Current Balance', m(sale.customerBalance), true)}` : ''}`;
     }
+    // ── A4 invoice layout "Classic" (Receipt & POS → A4 invoice layout) ──
+    // Black and white like a distributor's bill: the shop at the top, Bill to on the left and the invoice number, date and
+    // salesman on the right, a ruled table (CTN | Pcs when every line is in cartons or pieces, else Qty | Unit) with each
+    // line's discount, and the totals with the amount in words at the foot of the page.
+    const CTN = /^(ctn|ctns|carton|cartons)$/i, PCS = /^(pc|pcs|piece|pieces|no|nos)?$/i;
+    function a4Classic(sale, opts, { r, c, n, m, shopName, items }) {
+        const B = 'border:1px solid #000;padding:4px 6px', H = `${B};font-weight:700;text-align:center;background:#fff`;
+        const unit = i => String(i.unitName || '').trim();
+        const split = items.length > 0 && items.every(i => CTN.test(unit(i)) || PCS.test(unit(i)));
+        const gross = i => (i.gross !== undefined && i.gross !== null ? Number(i.gross) : Math.round(Number(i.qty || 0) * Number(i.price || 0)));
+        const disc = i => (i.discount !== undefined && i.discount !== null ? Number(i.discount) : Math.max(0, gross(i) - Number(i.total || 0) + Number(i.tax || 0)));
+        const pct = i => { const g = gross(i), d = disc(i); return g > 0 && d > 0 ? String(Math.round(d / g * 10000) / 100) : ''; };
+        const tax = items.some(i => Number(i.tax));
+        const q = v => HP.fmt.qty(v);
+        const sumGross = items.reduce((t, i) => t + gross(i), 0), sumDisc = items.reduce((t, i) => t + disc(i), 0);
+        const num = (v, extra = '') => html`<td style="${B};text-align:right;white-space:nowrap;${extra}">${v}</td>`;
+        const who = sale.customerName || 'Walk-in Customer';
+        const rows = items.map((i, k) => html`<tr>
+            <td style="${B};text-align:center">${k + 1}</td>
+            ${split ? html`${num(CTN.test(unit(i)) ? q(i.qty) : '')}${num(CTN.test(unit(i)) ? '' : q(i.qty))}` : html`${num(q(i.qty))}<td style="${B}">${unit(i)}</td>`}
+            <td style="${B}">${i.name}${i.serial ? html` <span style="font-size:10px">(S/N ${i.serial})</span>` : ''}</td>
+            ${num(m(i.price))}${num(pct(i))}${num(m(disc(i)))}${tax ? num(m(i.tax || 0)) : ''}${num(m(i.total), 'font-weight:700')}</tr>`);
+        const cell = (label, v, big) => html`<div style="text-align:center;min-width:90px"><div style="font-size:11px">${label}</div><div style="font-weight:700;${big ? 'font-size:18px' : 'font-size:13px'}">${v}</div></div>`;
+        const kv = (k, v) => html`<tr><td style="padding:1px 10px 1px 0">${k}</td><td style="text-align:right;font-weight:700">${v}</td></tr>`;
+        const bal = r.showPrevBalance && sale.customerId && sale.customerBalance !== undefined;
+        const me = (HP.session && (HP.session.name || (HP.session.user && HP.session.user.name))) || '';
+        return html`<div class="receipt a4 classic ${r.width === 'A5' ? 'pg-a5' : ''}" style="font-family:Arial, Helvetica, 'HP Urdu', sans-serif;font-size:12px;color:#000">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px">
+            <div>${r.showLogo && c.logo ? html`<img src="${logoSrc(c.logo)}" style="height:70px;max-width:160px;object-fit:contain" alt="">` : ''}</div>
+            <div style="text-align:right"><div style="font-size:24px;font-weight:700">${shopName}</div>${c.address ? html`<div>${c.address}</div>` : ''}${c.phone ? html`<div>Phone: ${c.phone}</div>` : ''}${c.whatsapp ? html`<div>WhatsApp: ${c.whatsapp}</div>` : ''}${r.showTaxId && c.taxId ? html`<div>NTN: ${c.taxId}</div>` : ''}</div></div>
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:24px;margin-top:14px">
+            <div>${r.showCustomer !== false ? html`<div style="font-size:11px">Bill to</div><div style="font-size:14px;font-weight:700;text-transform:uppercase">${who}</div>${sale.customerAddress ? html`<div>${sale.customerAddress}</div>` : ''}${sale.customerCity ? html`<div>City: ${sale.customerCity}</div>` : ''}${sale.customerPhone ? html`<div>Phone #: ${sale.customerPhone}</div>` : ''}` : ''}</div>
+            <table style="border-collapse:collapse">${opts.estimate ? '' : kv('Invoice #:', sale.number)}${kv('Invoice Date:', HP.fmt.date(sale.date || new Date()))}${kv('Time:', HP.fmt.time(sale.date || new Date()))}${sale.cashierName || me ? kv('Salesman:', sale.cashierName || me) : ''}${opts.copyLabel ? kv('', opts.copyLabel) : ''}</table></div>
+          <div style="text-align:center;font-size:20px;font-weight:700;margin:8px 0 6px">${opts.estimate ? 'Estimate / Quotation' : 'Invoice'}</div>
+          <table style="width:100%;border-collapse:collapse">
+            <thead><tr><th style="${H};width:32px" rowspan="2">Sr</th>${split ? html`<th style="${H};width:48px" rowspan="2">CTN</th><th style="${H};width:48px" rowspan="2">Pcs</th>` : html`<th style="${H};width:56px" rowspan="2">Qty</th><th style="${H};width:52px" rowspan="2">Unit</th>`}
+              <th style="${H};text-align:left" rowspan="2">Product Name</th><th style="${H};width:80px" rowspan="2">Rate</th><th style="${H}" colspan="2">Discount</th>${tax ? html`<th style="${H};width:70px" rowspan="2">Tax</th>` : ''}<th style="${H};width:96px" rowspan="2">Total</th></tr>
+              <tr><th style="${H};width:44px">%</th><th style="${H};width:72px">Amt.</th></tr></thead>
+            <tbody>${rows}</tbody></table>
+          <div style="flex:1"></div>
+          <div style="margin-top:18px;border-top:1px solid #000;padding-top:8px">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">
+              <div style="display:flex;gap:14px;flex:none">${cell('Gross Amt', m(sumGross))}${cell('Discount', m(sumDisc))}${tax ? cell('Tax', m(sale.tax)) : ''}${Number(sale.paid) && Number(sale.due) ? html`${cell('Paid', m(sale.paid))}${cell('Due (Udhar)', m(sale.due))}` : ''}</div>
+              <div style="text-align:right;flex:1"><div style="display:flex;gap:16px;justify-content:flex-end;align-items:baseline"><span style="font-weight:700;font-size:14px">Net Amount</span><span style="font-weight:700;font-size:20px">${m(sale.total)}</span></div>
+                <div style="font-weight:700;font-size:12px">${Calc.words(sale.total)}</div></div></div>
+            ${bal ? html`<div style="display:flex;justify-content:flex-end;gap:18px;margin-top:6px">${cell('Previous Balance', m(Number(sale.customerBalance) - Number(sale.due || 0)))}${cell('This Bill (due)', m(sale.due || 0))}${cell('Current Balance', m(sale.customerBalance), true)}</div>` : ''}
+            <div style="margin-top:8px;border-top:1px solid #000;padding-top:4px">Remarks: ${sale.note || ''}</div>
+            ${r.showBank && r.bankDetails ? html`<div style="margin-top:4px;white-space:pre-line"><b>Bank details:</b> ${r.bankDetails}</div>` : ''}
+            ${r.showTerms && n.terms ? html`<div dir="auto" style="margin-top:8px;border-top:1px solid #000;border-bottom:1px solid #000;padding:4px 0;text-align:center">${n.terms}</div>` : ''}
+            ${r.showSignature ? html`<div style="display:flex;justify-content:flex-end;margin-top:28px"><div style="border-top:1px solid #000;width:180px;text-align:center;padding-top:2px">Authorised signature</div></div>` : ''}
+            <div style="display:flex;justify-content:space-between;gap:12px;margin-top:8px;font-size:11px"><span>Prepared By: ${sale.cashierName || me}</span><span>Printed By: ${me}</span><span>Print Date: ${HP.fmt.date(new Date())}</span></div>
+            ${n.footer ? html`<div style="text-align:center;margin-top:6px;font-size:11px">${n.footer}</div>` : ''}</div></div>`;
+    }
+
     const qrPayload = (sale, c, r) => (r.qrType === 'PAYMENT' ? `pay:${c.name || ''}:${(Number(sale.total) / 100).toFixed(2)}:${sale.number}` : `${c.name || 'HisabPro'} | ${sale.number} | Rs ${(Number(sale.total) / 100).toFixed(2)} | ${sale.date ? new Date(sale.date).toISOString() : ''}`);
 
     // print n copies (Default Print Copies setting); labels per the spec: 1 customer, 2 + merchant, 3 + logistics
@@ -283,7 +335,7 @@
         const row = (l, v, b) => html`<div style="display:flex;justify-content:space-between;gap:8px;${b ? `font-weight:700;font-size:${thermalSize(r) + 2}px` : ''}"><span>${l}</span><span>${v}</span></div>`;
         const hasBal = p.balance !== null && p.balance !== undefined;
         const balWord = vendor ? 'Payable' : 'Receivable';
-        return html`<div class="receipt ${width}" style="padding:4px;${thermalStyle(r)}">
+        return html`<div class="receipt ${width}${r.darkText === true && r.boldText !== true ? ' dark' : ''}" style="padding:4px;${thermalStyle(r)}">
             ${r.showLogo && c.logo ? thermalLogo(c.logo, r) : ''}
             ${nameLine(r, c, shopName, thermalSize(r))}
             ${c.address ? html`<div style="text-align:center">${c.address}</div>` : ''}${c.phone ? html`<div style="text-align:center">Tel: ${c.phone}</div>` : ''}

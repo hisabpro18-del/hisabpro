@@ -12,7 +12,7 @@ test('shop requests: wholesale per line, stock & price, payments, search, dashbo
     const surf = (await h.post('/api/inventory/products', { name: 'Excel Surf 200g', retailPrice: 120000, wholesalePrice: 108000, cost: 100000, baseUnitId: ctn.id, altUnits: [{ unitId: pcs.id, factor: 36 }], openingStock: 10 })).data.id;
     const soap = (await h.post('/api/inventory/products', { name: 'Soap', retailPrice: 12000, wholesalePrice: 10000, cost: 8000, openingStock: 50 })).data.id;
     const salt = (await h.post('/api/inventory/products', { name: 'Salt', retailPrice: 5000, cost: 4000, openingStock: 20 })).data.id; // no wholesale price
-    const customer = (await h.post('/api/parties', { type: 'CUSTOMER', name: 'Bilal Store', phone: '0300-7654321' })).data;
+    const customer = (await h.post('/api/parties', { type: 'CUSTOMER', name: 'Bilal Store', phone: '0300-7654321', address: 'High Street', city: 'Sahiwal' })).data;
     const vendor = (await h.post('/api/parties', { type: 'VENDOR', name: 'Lever Distributor', phone: '03011112222' })).data;
 
     await t.test('POS: each line has its own price — wholesale on one line, retail on another, in one bill', async () => {
@@ -169,6 +169,7 @@ test('shop requests: wholesale per line, stock & price, payments, search, dashbo
         const one = (await h.get('/api/pos/sales?q=Bilal')).data.sales[0];
         const full = await h.get('/api/pos/sales/' + one.id);
         assert.equal(full.data.customerPhone, '0300-7654321');
+        assert.deepEqual([full.data.customerAddress, full.data.customerCity], ['High Street', 'Sahiwal']); // Bill to on the A4 Classic invoice
     });
 
     await t.test('review fixes: a resent batch is not applied twice; invoice numbers do not match phones; back-dated receipts agree', async () => {
@@ -206,6 +207,8 @@ test('shop requests: wholesale per line, stock & price, payments, search, dashbo
         const saved = (await h.put('/api/settings/receipt', { boldText: true, textSize: 14 })).data;
         assert.deepEqual([saved.boldText, saved.textSize], [true, 14]);
         assert.equal((await h.put('/api/settings/receipt', { textSize: 20 })).status, 400);
+        assert.equal(rc.darkText, false); // "Thin but darker" print is chosen per shop
+        assert.deepEqual(Object.values((({ boldText, darkText }) => ({ boldText, darkText }))((await h.put('/api/settings/receipt', { boldText: false, darkText: true })).data)), [false, true]);
         assert.equal(rc.logoSize, 'M');
         assert.equal((await h.put('/api/settings/receipt', { logoSize: 'L' })).data.logoSize, 'L');
         assert.equal((await h.put('/api/settings/receipt', { logoSize: 'XL' })).status, 400);
@@ -214,6 +217,9 @@ test('shop requests: wholesale per line, stock & price, payments, search, dashbo
         assert.equal(rc.itemLayout, 'CLASSIC'); // the approved look stays the default; Columns is chosen per shop
         assert.equal((await h.put('/api/settings/receipt', { itemLayout: 'columns' })).data.itemLayout, 'COLUMNS');
         assert.equal((await h.put('/api/settings/receipt', { itemLayout: 'WIDE' })).status, 400);
+        assert.equal(rc.a4Layout, 'MODERN'); // A4 invoice layout: Modern stays the default
+        assert.equal((await h.put('/api/settings/receipt', { a4Layout: 'classic' })).data.a4Layout, 'CLASSIC');
+        assert.equal((await h.put('/api/settings/receipt', { a4Layout: 'FANCY' })).status, 400);
     });
 
     await t.test('dashboard Show Details: an owner password opens it; a wrong one is a 400 (not a sign-out)', async () => {

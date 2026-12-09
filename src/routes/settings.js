@@ -58,8 +58,10 @@ const READ = {
         if (has(b, 'copies')) { const n = num(b.copies, 'Default Print Copies', { min: 1, max: 3, allowEmpty: false }); if (!Number.isInteger(n)) throw new HttpError(400, 'Default Print Copies must be 1, 2 or 3.'); o.copies = n; }
         if (has(b, 'bankDetails')) o.bankDetails = str(b.bankDetails, 500);
         if (has(b, 'boldText')) o.boldText = bool(b.boldText);
+        if (has(b, 'darkText')) o.darkText = bool(b.darkText);
         if (has(b, 'logoSize')) o.logoSize = oneOf(String(b.logoSize).toUpperCase(), ['S', 'M', 'L'], 'Logo size');
         if (has(b, 'textSize')) o.textSize = Number(oneOf(String(b.textSize), ['12', '13', '14'], 'Thermal text size'));
+        if (has(b, 'a4Layout')) o.a4Layout = oneOf(String(b.a4Layout).toUpperCase(), ['MODERN', 'CLASSIC'], 'A4 invoice layout');
         if (has(b, 'itemLayout')) o.itemLayout = oneOf(String(b.itemLayout).toUpperCase(), ['CLASSIC', 'COLUMNS'], 'Thermal bill layout');
         return o;
     },

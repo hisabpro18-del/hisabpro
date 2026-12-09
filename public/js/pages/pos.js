@@ -374,7 +374,7 @@ HP.page('/pos', {
                 const lastCustomerPhone = cart.customer ? cart.customer.phone : '';
                 cart = fresh(); lastPrices = {};
                 busy = false; draw();
-                if (sale.customerId) { try { const full = await api.get('/api/pos/sales/' + sale.id); sale.customerBalance = full.customerBalance; } catch { } }
+                if (sale.customerId) { try { const full = await api.get('/api/pos/sales/' + sale.id); for (const k of ['customerBalance', 'customerPhone', 'customerAddress', 'customerCity']) sale[k] = full[k]; } catch { } }
                 if (boot.receipt.autoPrint) HP.receipt.printSale(sale);
                 HP.receipt.preview(sale, { phone: lastCustomerPhone, title: `${sale.number} · ${fmt.money(sale.total)}${sale.change ? ` · change ${fmt.money(sale.change)}` : ''}`, onNew: () => left.querySelector('[data-search]')?.focus() });
             } catch (e) { busy = false; drawRight(); ui.fail(e); }
@@ -408,7 +408,8 @@ HP.page('/pos', {
         function estimate() {
             if (!cart.lines.length) return;
             const tt = totals();
-            const sale = { number: 'ESTIMATE', date: new Date(), customerName: cart.customer ? cart.customer.name : cart.customerName, items: cart.lines.map((l, i) => ({ name: l.name, qty: l.qty, unitName: l.unitName, price: Math.round(l.price), mrp: Math.round(l.price), total: tt.lines[i].total, serial: l.serial })), subtotal: tt.subtotal, discount: tt.discount, tax: tt.tax, total: tt.total, payments: [] };
+            const cu = cart.customer || {};
+            const sale = { number: 'ESTIMATE', date: new Date(), customerName: cart.customer ? cart.customer.name : cart.customerName, customerPhone: cu.phone || '', customerAddress: cu.address || '', customerCity: cu.city || '', items: cart.lines.map((l, i) => ({ name: l.name, qty: l.qty, unitName: l.unitName, price: Math.round(l.price), mrp: Math.round(l.price), gross: tt.lines[i].gross, discount: tt.lines[i].discount, tax: tt.lines[i].tax, total: tt.lines[i].total, serial: l.serial })), subtotal: tt.subtotal, discount: tt.discount, tax: tt.tax, total: tt.total, payments: [] };
             HP.receipt.printSale(sale, { estimate: true });
         }
         function newCustomer() {

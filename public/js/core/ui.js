@@ -365,6 +365,7 @@
             const rc = (HP.session && HP.session.settings && HP.session.settings.receipt) || {};
             const size = Math.min(14, Math.max(12, Number(rc.textSize) || 12));
             root.insertAdjacentHTML('afterbegin', `<style>@page { margin: 2mm 4mm; } .receipt.w58, .receipt.w80 { font-size: ${size}px;${rc.boldText === true ? ' font-weight: 700;' : ''} }</style>`);
+            if (rc.darkText === true && rc.boldText !== true) root.querySelectorAll('.receipt.w58, .receipt.w80').forEach(x => x.classList.add('dark')); // Thin but darker
         }
         // let barcodes / images render before printing
         // (not a bill printed on the other paper by choice — Print A4 / Print Thermal: the dialog opens so its printer can be picked)

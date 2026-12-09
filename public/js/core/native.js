@@ -49,7 +49,8 @@
     const RECEIPT_CSS = `*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}img,svg{vertical-align:middle}
         .receipt{font-family:${MONO};color:#000;background:#fff;font-size:12px;line-height:1.35;font-weight:500}
         .receipt.w58{width:54mm}.receipt.w80{width:72mm}.receipt hr{border:0;border-top:1px dashed #000;margin:6px 0}
-        .receipt table{border-collapse:collapse;width:100%}.receipt td{padding:0}.receipt img{max-width:100%}`;
+        .receipt table{border-collapse:collapse;width:100%}.receipt td{padding:0}.receipt img{max-width:100%}
+        .receipt.dark{-webkit-text-stroke:0.35px #000}.receipt.dark b,.receipt.dark strong,.receipt.dark th,.receipt.dark [style*="font-weight:700"]{-webkit-text-stroke:0.3px #000}`;
     async function receiptPicture(el, dots) {
         const { g, H } = await receiptCanvas(el, dots);
         return EscPos.trim(EscPos.toMono(g.getImageData(0, 0, dots, H).data, dots, H));

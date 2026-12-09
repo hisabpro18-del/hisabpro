@@ -251,11 +251,12 @@ router.post('/sales', SELL, async (req, res) => {
     res.json(saleView(sale));
 });
 
-// balance of the sale's customer before and after (for "Show Previous Balance" on the receipt)
+// balance of the sale's customer before and after (for "Show Previous Balance" on the receipt), and the customer's phone,
+// address and city (the A4 "Classic" invoice prints them under Bill to)
 async function withBalance(t, s) {
     if (!s.customerId) return s;
-    const [now, party] = await Promise.all([ledger.balance(t, s.customerId, false), prisma.party.findFirst({ where: { id: s.customerId, tenantId: t }, select: { phone: true } })]);
-    return { ...s, customerBalance: now, customerPhone: party ? party.phone : '' };
+    const [now, party] = await Promise.all([ledger.balance(t, s.customerId, false), prisma.party.findFirst({ where: { id: s.customerId, tenantId: t }, select: { phone: true, address: true, city: true } })]);
+    return { ...s, customerBalance: now, customerPhone: party ? party.phone : '', customerAddress: party ? party.address : '', customerCity: party ? party.city : '' };
 }
 
 router.get('/sales', VIEW, async (req, res) => {

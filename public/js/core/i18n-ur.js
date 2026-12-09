@@ -2377,11 +2377,22 @@ window.HP_UR = {
   // Settings: thermal bill layout (2026-12)
   "Thermal bill layout": "تھرمل بل کی ترتیب",
   "Classic: name, then qty | rate under it": "کلاسک: پہلے نام، اس کے نیچے تعداد | ریٹ",
-  "Columns: Item · Qty · Rate · Amount in one row": "کالم: آئٹم · تعداد · ریٹ · رقم ایک ہی لائن میں",
-  "Columns prints each whole name on one line (smaller letters for long names)": "کالم والی ترتیب ہر نام پورا ایک لائن میں پرنٹ کرتی ہے (لمبے نام چھوٹے حروف میں)",
+  "Columns: thin name, then Qty · Rate · Amount under it": "کالم: باریک نام، اس کے نیچے تعداد · ریٹ · رقم",
+  "Thermal print text": "تھرمل پرنٹ کی لکھائی",
+  "Thin, product names bold": "باریک، صرف اشیاء کے نام موٹے",
+  "Thin but darker (clearer print), product names bold": "باریک مگر گہری (صاف پرنٹ)، اشیاء کے نام موٹے",
+  "Every line bold (darker)": "ہر لائن موٹی (گہری)",
+  "How the text of 58 / 80 mm slips prints": "58 / 80 ملی میٹر پرچی کی لکھائی کیسے پرنٹ ہو",
+  "Columns: thin letters, amounts and totals bold, numbers in straight columns": "کالم: باریک لکھائی، رقم اور ٹوٹل موٹے، ہندسے سیدھی قطاروں میں",
   // Bill preview: Print Thermal / Print A4 (2026-12)
   "Print Thermal": "تھرمل پرنٹ",
   "Print A4": "A4 پرنٹ",
   "items: Print A4 is easier to read": "آئٹمز: A4 پرنٹ پڑھنے میں آسان ہے",
-  "More than 8 items: A4 suggested": "8 سے زیادہ آئٹمز: A4 بہتر رہے گا"
+  "More than 8 items: A4 suggested": "8 سے زیادہ آئٹمز: A4 بہتر رہے گا",
+  // A4 invoice layout (2026-12)
+  "A4 INVOICE LAYOUT": "A4 بل کا انداز",
+  "Modern": "جدید",
+  "Brand colour band and table (A4 bills, Print A4)": "برانڈ رنگ کی پٹی اور ٹیبل (A4 بل، Print A4)",
+  "Classic wholesale": "سادہ ہول سیل",
+  "Black & white like a distributor bill: CTN / Pcs, discount, totals at the foot": "ڈسٹری بیوٹر کے بل جیسا سیاہ و سفید: CTN / Pcs، رعایت، ٹوٹل صفحے کے نیچے"
 };
