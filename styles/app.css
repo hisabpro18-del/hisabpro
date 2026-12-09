@@ -142,6 +142,11 @@ body { @apply bg-canvas text-ink font-sans antialiased; font-size: 14px; }
 .receipt.w80 { width: 72mm; }
 .receipt.a4 { width: 100%; max-width: 190mm; font-family: var(--font-sans); font-size: 12px; }
 .receipt hr { border: 0; border-top: 1px dashed #000; margin: 6px 0; }
+/* Thermal bill layout "Columns" (Receipt & POS): solid black lines, the totals' amounts semi-bold, nothing greyed */
+.receipt.cols { -webkit-print-color-adjust: exact; print-color-adjust: exact; line-height: 1.3; }
+.receipt.cols hr { border-top-style: solid; margin: 5px 0; }
+.receipt.cols td { color: #000; padding-left: 0; padding-right: 0; }
+.receipt.cols .tot td:last-child { font-weight: 600; }
 
 /* scrollbar */
 .thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }

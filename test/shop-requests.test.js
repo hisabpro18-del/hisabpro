@@ -97,6 +97,41 @@ test('shop requests: wholesale per line, stock & price, payments, search, dashbo
         assert.equal((await h.post('/api/inventory/stock-price/save', { changes: [{ productId: soap, retailPrice: 1 }] }, viewer)).status, 403);
     });
 
+    await t.test('Stock & Price: names and units typed in the table (Save All Changes)', async () => {
+        const dzn = units.find(u => u.shortCode === 'Dzn');
+        const p = (await h.post('/api/inventory/products', { name: 'Biscuit Pack', retailPrice: 60000, cost: 50000, baseUnitId: ctn.id, altUnits: [{ unitId: pcs.id, factor: 24, price: 3000 }, { unitId: dzn.id, factor: 2 }], openingStock: 5, sku: 'BIS-1', barcode: '8961000000011' })).data.id;
+        const listed = (await h.get('/api/inventory/stock-price')).data;
+        const row = listed.products.find(x => x.id === p);
+        assert.equal(row.baseUnitId, ctn.id);
+        assert.equal(row.altUnits.length, 2);
+        assert.ok(listed.units.some(u => u.id === dzn.id && u.shortCode === 'Dzn'));
+        // rename, and the first alternate unit from 24 Pcs to 12 Pcs (its own price kept; the Dozen row untouched)
+        const r = await h.post('/api/inventory/stock-price/save', { changes: [{ productId: p, name: '  Biscuit Family Pack ', altUnits: [{ unitId: pcs.id, factor: 12, price: 3000 }, { unitId: dzn.id, factor: 2, price: null }] }] });
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.equal(r.data.updated, 1);
+        const after = (await h.get('/api/inventory/products/' + p)).data;
+        assert.equal(after.name, 'Biscuit Family Pack');
+        assert.deepEqual([after.sku, after.barcode, after.stock], ['BIS-1', '8961000000011', 5]); // codes and stock stay
+        assert.deepEqual(after.altUnits.map(a => [a.unitId, a.factor, a.price]), [[pcs.id, 12, 3000], [dzn.id, 2, null]]);
+        // the POS sells it under the new name, with the new conversion: 12 Pcs = 1 Ctn
+        const sale = await h.post('/api/pos/sales', { items: [{ productId: p, unitId: pcs.id, qty: 12 }], payments: [{ method: 'CASH', amount: 36000 }] });
+        assert.equal(sale.status, 200, JSON.stringify(sale.data));
+        assert.equal(sale.data.items[0].name, 'Biscuit Family Pack');
+        assert.equal((await h.get('/api/inventory/products/' + p)).data.stock, 4);
+        // a new base unit: Dozen as the base and as an alternate at once is refused; base Pcs with no alternates is fine
+        assert.equal((await h.post('/api/inventory/stock-price/save', { changes: [{ productId: p, baseUnitId: dzn.id }] })).status, 400);
+        const b = await h.post('/api/inventory/stock-price/save', { changes: [{ productId: p, baseUnitId: pcs.id, altUnits: [] }] });
+        assert.equal(b.status, 200, JSON.stringify(b.data));
+        const now = (await h.get('/api/inventory/products/' + p)).data;
+        assert.deepEqual([now.baseUnitId, now.altUnits.length], [pcs.id, 0]);
+        // bad input: an empty name, a unit of no shop, a conversion of 0
+        assert.equal((await h.post('/api/inventory/stock-price/save', { changes: [{ productId: p, name: '   ' }] })).status, 400);
+        assert.equal((await h.post('/api/inventory/stock-price/save', { changes: [{ productId: p, baseUnitId: '00000000-0000-4000-8000-000000000000' }] })).status, 400);
+        assert.equal((await h.post('/api/inventory/stock-price/save', { changes: [{ productId: p, altUnits: [{ unitId: dzn.id, factor: 0 }] }] })).status, 400);
+        // the same name again changes nothing
+        assert.equal((await h.post('/api/inventory/stock-price/save', { changes: [{ productId: p, name: 'Biscuit Family Pack' }] })).data.updated, 0);
+    });
+
     await t.test('a product edited in its drawer and a stock adjustment are in the history too', async () => {
         const cur = (await h.get('/api/inventory/products/' + salt)).data;
         assert.equal((await h.put('/api/inventory/products/' + salt, { ...cur, retailPrice: 5500 })).status, 200);
@@ -176,6 +211,9 @@ test('shop requests: wholesale per line, stock & price, payments, search, dashbo
         assert.equal((await h.put('/api/settings/receipt', { logoSize: 'XL' })).status, 400);
         assert.equal(rc.showShopName, true);
         assert.equal((await h.put('/api/settings/receipt', { showShopName: false })).data.showShopName, false);
+        assert.equal(rc.itemLayout, 'CLASSIC'); // the approved look stays the default; Columns is chosen per shop
+        assert.equal((await h.put('/api/settings/receipt', { itemLayout: 'columns' })).data.itemLayout, 'COLUMNS');
+        assert.equal((await h.put('/api/settings/receipt', { itemLayout: 'WIDE' })).status, 400);
     });
 
     await t.test('dashboard Show Details: an owner password opens it; a wrong one is a 400 (not a sign-out)', async () => {

@@ -37,12 +37,29 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
     const vendor = ok(await call('POST', '/api/parties', { type: 'VENDOR', name: 'Tea Distributor', phone: '03011112222', openingBalance: 0 }, tk), 'vendor');
     const customer = ok(await call('POST', '/api/parties', { type: 'CUSTOMER', name: 'Shop B', phone: '03001239999', group: 'WHOLESALE' }, tk), 'customer');
 
-    await t.test('purchases on the PC: stock in, weighted cost, vendor khata', async () => {
+    await t.test('purchases on the PC: stock in, latest rate is the cost, vendor khata, edit and delete', async () => {
         const p = ok(await call('POST', '/api/purchases', { vendorId: vendor.id, items: [{ productId: product, unitId: ctn.id, qty: 5, cost: 130000 }], paid: 300000, paymentMethod: 'CASH' }, tk), 'purchase');
         assert.equal(p.total ?? 650000, 650000);
-        const prod = ok(await call('GET', '/api/inventory/products/' + product, null, tk), 'product get');
+        const get = async () => ok(await call('GET', '/api/inventory/products/' + product, null, tk), 'product get');
+        let prod = await get();
         assert.equal(prod.stock, 10);
-        assert.equal(prod.cost, 125000);
+        assert.equal(prod.cost, 130000);
+        assert.equal(prod.retailPrice, 150000);
+        // a second purchase, edited and deleted on the PC: stock, cost and the vendor's khata come back to the first one
+        const vendorBal = async () => ok(await call('GET', '/api/parties/' + vendor.id, null, tk), 'vendor').balance;
+        const q = ok(await call('POST', '/api/purchases', { vendorId: vendor.id, items: [{ productId: product, unitId: ctn.id, qty: 1, cost: 140000 }] }, tk), 'second purchase');
+        assert.equal((await get()).cost, 140000);
+        const e = ok(await call('PUT', '/api/purchases/' + q.id, { vendorId: vendor.id, items: [{ productId: product, unitId: ctn.id, qty: 2, cost: 135000 }], paid: 50000, paymentMethod: 'CASH' }, tk), 'edit');
+        assert.deepEqual([e.number, e.total, e.paid], [q.number, 270000, 50000]);
+        prod = await get();
+        assert.deepEqual([prod.stock, prod.cost], [12, 135000]);
+        assert.equal(await vendorBal(), 350000 + 220000);
+        ok(await call('DELETE', '/api/purchases/' + q.id, null, tk), 'delete');
+        prod = await get();
+        assert.deepEqual([prod.stock, prod.cost], [10, 130000]);
+        assert.equal(await vendorBal(), 350000);
+        const hist = ok(await call('GET', `/api/inventory/stock-price/history?productId=${product}&field=COST`, null, tk), 'cost history');
+        assert.deepEqual(hist.map(x => x.newPrice), [130000, 135000, 140000, 130000]);
     });
 
     await t.test('POS wholesale credit sale in pieces, khata receive and promise on the PC', async () => {
@@ -76,9 +93,9 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
         const d = ok(await call('GET', '/api/reports/dashboard?preset=month', null, tk), 'dashboard');
         assert.ok(d.period);
         const pl = ok(await call('GET', '/api/reports/profit-loss?preset=month', null, tk), 'p&l').pl;
-        // revenue 280000; cogs 2 cartons × 125000 = 250000; expenses 50000 + 3000000 salary
+        // revenue 280000; cogs 2 cartons × 130000 (the latest purchase rate) = 260000; expenses 50000 + 3000000 salary
         assert.equal(pl.revenue, 280000);
-        assert.equal(pl.cogs, 250000);
+        assert.equal(pl.cogs, 260000);
         assert.equal(pl.expenses, 3050000);
         for (const p of ['sales', 'purchases', 'inventory', 'expenses', 'financial', 'tax', 'product-performance', 'reminders']) ok(await call('GET', `/api/reports/${p}?preset=month`, null, tk), p);
         ok(await call('PUT', '/api/settings/company', { address: 'Shop 12, Main Bazar' }, tk), 'settings put');
@@ -121,7 +138,7 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
         await waitFor(async () => (await call('GET', '/api/desktop/status')).data.pending === 0, 30000);
         const pl = (await h.get('/api/reports/profit-loss?preset=month')).data.pl;
         assert.equal(pl.revenue, 280000);
-        assert.equal(pl.cogs, 250000);
+        assert.equal(pl.cogs, 260000);
         assert.equal(pl.expenses, 3050000);
         const k = (await h.get('/api/khata/summary')).data;
         assert.equal(k.kpis.totalReceivable, 200000);

@@ -14,12 +14,13 @@
     }
     HP.ui.afterPrintRender = renderCodes;
 
-    // sale: as returned by /api/pos/sales (money in paisa); opts: { estimate, copyLabel }
+    // sale: as returned by /api/pos/sales (money in paisa); opts: { estimate, copyLabel, paper: 'A4' | 'THERMAL' (else the
+    // shop's Receipt & POS → paper) }
     function receipt(sale, opts = {}) {
         const st = S();
         const r = { ...(st.receipt || {}) }, c = st.company || {}, n = st.numbering || {};
         const m = v => HP.fmt.money(v, { noSym: true });
-        const a4 = r.paper === 'A4' || r.paper === 'STANDARD';
+        const a4 = opts.paper ? opts.paper === 'A4' : shopA4(r);
         const width = a4 ? 'a4' : r.width === '58' ? 'w58' : 'w80';
         const items = sale.items || [];
         const totalQty = items.reduce((s, i) => s + Number(i.qty || 0), 0);
@@ -49,8 +50,9 @@
         // left it at the left edge of the paper. Width and height stay automatic, so it is never stretched.
         // (the thermal receipt prints one QR code: the WhatsApp one when the shop has a WhatsApp number, else Scan & Pay)
         const size = thermalSize(r);
-        return html`<div class="receipt ${width}" style="padding:4px;${thermalStyle(r)}">
-            ${r.showLogo && c.logo ? thermalLogo(c.logo, r) : ''}
+        const cols = r.itemLayout === 'COLUMNS'; // Receipt & POS → Thermal bill layout
+        return html`<div class="receipt ${width}${cols ? ' cols' : ''}" style="padding:4px;${thermalStyle(r)}${cols ? `;font-family:${COLS_FONT}` : ''}">
+            ${r.showLogo && c.logo ? thermalLogo(c.logo, r, cols) : ''}
             ${nameLine(r, c, shopName, size)}
             ${c.address ? html`<div style="text-align:center">${c.address}</div>` : ''}${c.phone ? html`<div style="text-align:center">Tel: ${c.phone}</div>` : ''}${r.showTaxId && c.taxId ? html`<div style="text-align:center">NTN: ${c.taxId}</div>` : ''}
             <div style="text-align:center;font-weight:700;margin-top:4px">${title}</div>
@@ -60,10 +62,10 @@
             <div style="display:flex;justify-content:space-between"><span>Time</span><span>${HP.fmt.time(sale.date || new Date())}</span></div>
             ${r.showCustomer ? html`<div style="display:flex;justify-content:space-between"><span>Customer</span><span>${sale.customerName || 'Walk-in Customer'}</span></div>` : ''}
             ${opts.copyLabel ? html`<div style="text-align:center">${opts.copyLabel}</div>` : ''}
-            <hr><div style="display:flex;justify-content:space-between;font-weight:700"><span>Qty | Rate</span><span>Amount</span></div><hr>
-            ${items.map((i, k) => html`<div style="font-weight:700;font-size:${size + 1}px;margin-top:3px">${k + 1}. ${i.name}${i.serial ? html` <span style="font-size:${size}px">(S/N ${i.serial})</span>` : ''}</div><div style="display:flex;justify-content:space-between;padding-left:10px"><span>${HP.fmt.qty(i.qty)}${i.unitName ? ' ' + i.unitName : ''} | ${m(i.price)}</span><span>${m(i.total)}</span></div>`)}
+            ${cols ? html`<hr>${itemColumns(items, m, size, width)}` : html`<hr><div style="display:flex;justify-content:space-between;font-weight:700"><span>Qty | Rate</span><span>Amount</span></div><hr>
+            ${items.map((i, k) => html`<div style="font-weight:700;font-size:${size + 1}px;margin-top:3px">${k + 1}. ${i.name}${i.serial ? html` <span style="font-size:${size}px">(S/N ${i.serial})</span>` : ''}</div><div style="display:flex;justify-content:space-between;padding-left:10px"><span>${HP.fmt.qty(i.qty)}${i.unitName ? ' ' + i.unitName : ''} | ${m(i.price)}</span><span>${m(i.total)}</span></div>`)}`}
             <hr><div style="display:flex;justify-content:space-between"><span>Total Item: ${items.length}</span><span>Total Qty: ${HP.fmt.qty(totalQty)}</span></div><hr>
-            <table style="width:100%">${totalsRows(sale, m, savings, r)}</table>
+            <table class="tot" style="width:100%">${totalsRows(sale, m, savings, r)}</table>
             ${r.amountInWords ? html`<hr><div><b>Amount in Words:</b> ${Calc.words(sale.total)}</div>` : ''}
             ${!opts.estimate && pay.length ? html`<hr>${pay.map(p => html`<div style="display:flex;justify-content:space-between"><span>${p.method === 'CASH' ? 'Cash Received' : p.method === 'CARD' ? 'Card' : 'Bank'}</span><span>${m(p.method === 'CASH' ? Number(p.amount) + Number(sale.change || 0) : p.amount)}</span></div>`)}${Number(sale.change) ? html`<div style="display:flex;justify-content:space-between"><span>Change</span><span>${m(sale.change)}</span></div>` : ''}` : ''}
             ${r.showBank && r.bankDetails ? html`<hr><div style="white-space:pre-line">${r.bankDetails}</div>` : ''}
@@ -141,7 +143,8 @@
     const LOGO = { S: [52, '45%'], M: [80, '65%'], L: [110, '90%'] };
     // the logo is stretched to that width (a small file grows too) and kept in shape: when that would make it taller than
     // the most height, it is drawn as tall as allowed, centred
-    const thermalLogo = (logo, r) => { const [h, w] = LOGO[r.logoSize] || LOGO.M; return html`<img src="${logoSrc(logo)}" style="display:block;margin:6px auto 4px;width:${w};height:auto;max-height:${h}px;object-fit:contain" alt="">`; };
+    // (tight: the Columns layout keeps the shop name close under the logo)
+    const thermalLogo = (logo, r, tight) => { const [h, w] = LOGO[r.logoSize] || LOGO.M; return html`<img src="${logoSrc(logo)}" style="display:block;margin:${tight ? '2px auto 0' : '6px auto 4px'};width:${w};height:auto;max-height:${h}px;object-fit:contain" alt="">`; };
 
     // the shop name under the logo; left out when Print Shop Name is off and the logo (which shows the name) is printed
     // (a logo that did not load, has nothing in it, or is still being read: the name is printed anyway)
@@ -150,6 +153,43 @@
     // thermal text: thin with the product names bold, or every line bold; its size (Receipt & POS; 12 px by default)
     const thermalSize = r => Math.min(14, Math.max(12, Number(r.textSize) || 12));
     const thermalStyle = r => `font-size:${thermalSize(r)}px;font-weight:${r.boldText === true ? 700 : 400}`;
+    const shopA4 = r => r.paper === 'A4' || r.paper === 'STANDARD';
+
+    // ── Thermal bill layout "Columns": Item | Qty | Rate | Amount in one row ──
+    // Every product name prints whole on one line (never cut, never "…"). The numbers take only the room their longest value
+    // needs; the name gets the rest, and a name longer than that is printed in smaller letters (down to 2 px under the slip's
+    // size: 10 px on a 12 px slip). A name that would need even smaller letters gets a line of its own across the slip, its
+    // numbers on the line under it.
+    const COLS_FONT = 'Arial, Helvetica, sans-serif'; // narrower than the classic monospace, so more of a name fits
+    let measurer = null;
+    const textW = (s, font) => { if (!measurer) measurer = document.createElement('canvas').getContext('2d'); measurer.font = font; return measurer.measureText(String(s)).width; };
+    function itemColumns(items, m, size, width) {
+        const room = (width === 'w58' ? 54 : 72) * 96 / 25.4 - 8; // the slip (54 / 72 mm) less its 4 px padding each side
+        const bold = px => `700 ${px}px ${COLS_FONT}`, semi = `600 ${size}px ${COLS_FONT}`;
+        const qtyOf = i => `${HP.fmt.qty(i.qty)}${i.unitName ? ' ' + i.unitName : ''}`;
+        const nameOf = i => `${i.name}${i.serial ? ` (S/N ${i.serial})` : ''}`;
+        const GAP = 6, MIN = Math.max(9, size - 2); // never much smaller than the rest of the slip
+        // a money column whose every value is whole rupees leaves out the ".00" (more room for the names)
+        const money = vals => (vals.every(v => Number(v) % 100 === 0) ? v => HP.fmt.money(v, { noSym: true, whole: true }) : m);
+        const mr = money(items.map(i => i.price)), ma = money(items.map(i => i.total));
+        const colW = (head, vals) => Math.ceil(Math.max(textW(head, bold(size)), ...vals.map(v => textW(v, semi)))) + GAP;
+        const wq = colW('Qty', items.map(qtyOf)), wr = colW('Rate', items.map(i => mr(i.price))), wa = colW('Amount', items.map(i => ma(i.total)));
+        const wn = room - wq - wr - wa - 1;
+        // the biggest letters (at most the slip's size) at which the name fits in w px
+        const fit = (text, w) => { const full = textW(text, bold(size)); return full <= w ? size : Math.floor(size * w / full * 10) / 10; };
+        // (name and numbers share one baseline, so a name in smaller letters still lines up with its numbers)
+        const num = (v, top) => html`<td style="text-align:right;font-weight:600;white-space:nowrap;vertical-align:baseline;padding-top:${top}px">${v}</td>`;
+        const nums = (i, top) => html`${num(qtyOf(i), top)}${num(mr(i.price), top)}${num(ma(i.total), top)}`;
+        const rows = items.map(i => {
+            const name = nameOf(i), px = fit(name, wn);
+            if (px >= MIN) return html`<tr><td style="white-space:nowrap;font-weight:700;font-size:${px}px;vertical-align:baseline;padding-top:3px">${name}</td>${nums(i, 3)}</tr>`;
+            const own = fit(name, room - 1); // its own line: as big as the whole width allows (wraps only when even 8 px is too big)
+            return html`<tr><td colspan="4" style="font-weight:700;padding-top:3px;${own >= 8 ? `white-space:nowrap;font-size:${own}px` : `font-size:${MIN}px`}">${name}</td></tr><tr><td></td>${nums(i, 0)}</tr>`;
+        });
+        return html`<table style="width:100%;border-collapse:collapse;table-layout:fixed"><colgroup><col><col style="width:${wq}px"><col style="width:${wr}px"><col style="width:${wa}px"></colgroup>
+            <thead><tr style="font-weight:700"><td style="border-bottom:1px solid #000;padding-bottom:2px">Item</td><td style="text-align:right;border-bottom:1px solid #000">Qty</td><td style="text-align:right;border-bottom:1px solid #000">Rate</td><td style="text-align:right;border-bottom:1px solid #000">Amount</td></tr></thead>
+            <tbody>${rows}</tbody></table>`;
+    }
 
     function totalsRows(sale, m, savings, r) {
         const row = (l, v, b) => html`<tr><td style="${b ? 'font-weight:700' : ''}">${l}</td><td style="text-align:right;${b ? 'font-weight:700' : ''}">${v}</td></tr>`;
@@ -165,7 +205,9 @@
         const copies = Math.max(1, Math.min(3, Number((S().receipt || {}).copies) || 1));
         const labels = ['Customer copy', 'Merchant copy', 'Logistics copy'];
         const parts = [];
-        for (let i = 0; i < (opts.estimate ? 1 : copies); i++) parts.push(html`<div style="${i ? 'page-break-before:always;' : ''}">${receipt(sale, { ...opts, copyLabel: copies > 1 ? labels[i] : '' })}</div>`);
+        // opts.paper: Print A4 / Print Thermal chosen for this bill; on the shop's other paper the printer is asked for
+        const other = opts.paper && (opts.paper === 'A4') !== shopA4(S().receipt || {});
+        for (let i = 0; i < (opts.estimate ? 1 : copies); i++) parts.push(html`<div style="${i ? 'page-break-before:always;' : ''}" ${other && !i ? HP.raw('data-pick-printer') : ''}>${receipt(sale, { ...opts, copyLabel: copies > 1 ? labels[i] : '' })}</div>`);
         HP.ui.print(html`${parts}`);
     }
 
@@ -207,14 +249,16 @@
 
     // a receipt preview inside a modal (white paper on grey)
     function preview(sale, { title, onNew, estimate, phone } = {}) {
+        // Print Thermal / Print A4 for this bill whatever the shop's usual paper; a long bill (more than 8 items) suggests A4
+        const n = (sale.items || []).length, many = n > 8;
         const m = HP.ui.modal({
-            title: title || sale.number, width: 470,
-            body: html`<div class="rounded-xl bg-slate-200 p-4 dark:bg-slate-800"><div class="mx-auto bg-white p-3 shadow" style="width:fit-content">${receipt(sale, { estimate })}</div></div>`,
-            footer: html`${!estimate && HP.khata ? html`<button class="btn btn-outline" data-wa>${HP.icon('arrowRight')}WhatsApp</button>` : ''}${HP.native ? html`<button class="btn btn-outline me-auto" data-pic title="Share the bill as a picture">${HP.icon('image')}Picture</button>` : ''}<button class="btn btn-outline" data-print>${HP.icon('printer')}Print</button>${onNew ? html`<button class="btn btn-primary" data-new>New Sale</button>` : html`<button class="btn btn-primary" data-close>Close</button>`}`,
+            title: title || sale.number, width: 560,
+            body: html`${many ? html`<div class="mb-2 flex items-center gap-1.5 text-xs text-muted">${HP.icon('info', 'w-3.5 h-3.5')}${n} ${HP.t('items: Print A4 is easier to read')}</div>` : ''}<div class="rounded-xl bg-slate-200 p-4 dark:bg-slate-800"><div class="mx-auto bg-white p-3 shadow" style="width:fit-content">${receipt(sale, { estimate })}</div></div>`,
+            footer: html`${!estimate && HP.khata ? html`<button class="btn btn-outline" data-wa>${HP.icon('arrowRight')}WhatsApp</button>` : ''}${HP.native ? html`<button class="btn btn-outline me-auto" data-pic title="Share the bill as a picture">${HP.icon('image')}Picture</button>` : ''}<button class="btn btn-outline" data-print="THERMAL">${HP.icon('printer')}${HP.t('Print Thermal')}</button><button class="btn ${many ? 'btn-accent' : 'btn-outline'}" data-print="A4" title="${many ? HP.t('More than 8 items: A4 suggested') : ''}">${HP.icon('printer')}${HP.t('Print A4')}</button>${onNew ? html`<button class="btn btn-primary" data-new>New Sale</button>` : html`<button class="btn btn-primary" data-close>Close</button>`}`,
             onClose: onNew,
         });
         renderCodes(m.el);
-        m.el.querySelector('[data-print]').addEventListener('click', () => printSale(sale, { estimate }));
+        m.el.querySelectorAll('[data-print]').forEach(b => b.addEventListener('click', () => printSale(sale, { estimate, paper: b.dataset.print })));
         const wa = m.el.querySelector('[data-wa]');
         if (wa) wa.addEventListener('click', () => sendWhatsApp(sale, phone));
         const pic = m.el.querySelector('[data-pic]');

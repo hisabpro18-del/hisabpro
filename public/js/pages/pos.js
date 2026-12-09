@@ -24,6 +24,13 @@ HP.page('/pos', {
         let cart = normalize(posDraft || fresh());
         posDraft = null;
         let busy = false;
+        let sel = -1; // the bill line picked with ↑ ↓ (+ − Delete act on it); the line added last is picked
+        // keyboard shortcut labels (not on a phone / tablet, which has no keyboard)
+        const touchOnly = !!(HP.native && HP.native.isApp());
+        const kbd = (k, extra = '') => (touchOnly ? '' : html`<span class="kbd ${extra}">${k}</span>`);
+        // the left menu can be hidden on wide screens: the products then use its width (this computer remembers it)
+        const navHidden = () => !!P.navHidden;
+        if (HP.shell.setNavHidden) HP.shell.setNavHidden(navHidden());
         const byId = Object.fromEntries(catalog.map(p => [p.id, p]));
         // Prices: each line is sold at Retail or Wholesale (the W button on the line); the Retail / Wholesale switch sets
         // every line of the bill at once. A product without a wholesale price is sold at its retail price.
@@ -70,16 +77,23 @@ HP.page('/pos', {
         if (seen) seen.observe(right);
         cartbar.addEventListener('click', e => { if (e.target.closest('[data-gocart]')) right.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
 
-        const filtered = () => catalog.filter(p => (cat === 'ALL' || p.categoryId === cat) && (!q || [p.name, p.sku, p.barcode, p.formula].some(v => String(v || '').toLowerCase().includes(q.toLowerCase()))));
+        // search: words in any order, part of a word, extra spaces / punctuation ignored, best matches first (shared/search.js)
+        let memo = { key: null, list: null };
+        const filtered = () => {
+            const key = `${cat}\u0000${q}\u0000${catalog.length}`;
+            if (memo.key !== key) memo = { key, list: ProductSearch.search(cat === 'ALL' ? catalog : catalog.filter(p => p.categoryId === cat), q) };
+            return memo.list;
+        };
         const inCart = id => cart.lines.filter(l => l.productId === id).reduce((s, l) => s + l.qty / (l.factor || 1), 0);
 
         function drawLeft() {
             const cats = boot.categories.filter(c => catalog.some(p => p.categoryId === c.id));
             const list = filtered();
             left.innerHTML = String(html`<div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <h1 class="text-2xl font-bold">${t('POS Terminal')}</h1>
-                <div class="flex flex-wrap items-center gap-2">${ui.seg('price', [['RETAIL', 'Retail price'], ['WHOLESALE', 'Wholesale price']], billMode())}${ui.seg('view', [['VISUAL', 'Visual / Touch'], ['RETAIL', 'Retail / Barcode']], P.view)}
-                  <button class="btn btn-outline" data-held>${t('View Held Sales')}</button></div></div>
+                <div class="flex items-center gap-2"><button type="button" class="btn-icon hidden lg:inline-flex" data-navtoggle aria-pressed="${navHidden() ? 'true' : 'false'}" aria-label="${navHidden() ? t('Show menu') : t('Hide menu')}" title="${navHidden() ? t('Show menu') : t('Hide menu')}">${icon(navHidden() ? 'menu' : 'panelLeft', 'w-5 h-5 rtl:-scale-x-100')}</button>
+                  <h1 class="text-2xl font-bold">${t('POS Terminal')}</h1></div>
+                <div class="flex flex-wrap items-center gap-2"><span class="flex items-center gap-1">${ui.seg('price', [['RETAIL', 'Retail price'], ['WHOLESALE', 'Wholesale price']], billMode())}${kbd('F2')}</span>${ui.seg('view', [['VISUAL', 'Visual / Touch'], ['RETAIL', 'Retail / Barcode']], P.view)}
+                  <button class="btn btn-outline" data-held>${t('View Held Sales')}${kbd('F5', 'ms-1')}</button></div></div>
               <div class="relative mb-3"><span class="absolute inset-y-0 start-3 flex items-center text-muted">${icon('search')}</span>
                 <input class="input h-11 ps-9 pe-12" placeholder="${t('Search / Barcode / Formula — 24*code adds 24')}" data-search value="${q}" autocomplete="off">${HP.native && HP.native.isApp() ? html`<button type="button" class="btn-icon absolute end-1 top-1 !h-9 !w-9 border-0" data-camscan aria-label="${t('Scan with camera')}" title="${t('Scan with camera')}">${icon('camera')}</button>` : html`<span class="kbd absolute end-3 top-3">F1</span>`}</div>
               <div class="thin-scroll -mx-4 mb-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0"><button class="chip shrink-0 ${cat === 'ALL' ? 'chip-on' : ''}" data-cat="ALL">${t('All')}</button>${cats.map(c => html`<button class="chip shrink-0 ${cat === c.id ? 'chip-on' : ''}" data-cat="${c.id}">${c.name}</button>`)}</div>
@@ -88,7 +102,7 @@ HP.page('/pos', {
         function productsHtml(list) {
             if (!list.length) return ui.empty({ iconName: 'package', title: catalog.length ? 'No products match' : 'No products yet', text: catalog.length ? 'Try another search or category.' : 'Add products under Inventory → Products.' });
             if (P.view === 'RETAIL') return html`<div class="card overflow-hidden"><table class="tbl" data-nopage><thead><tr><th>SKU / Barcode</th><th>Name</th><th class="!text-right">Price</th><th class="!text-right">Stock</th></tr></thead><tbody>${list.map((p, k) => html`<tr class="cursor-pointer ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-muted' : ''} ${k === hi ? 'bg-accent-soft outline-2 outline-accent' : ''}" data-add="${p.id}" ${k === hi ? raw('data-hi') : ''}><td class="font-mono text-xs text-muted">${p.barcode || p.sku || '—'}</td><td class="font-semibold">${p.name}</td><td class="num">${fmt.money(basePrice(p))}</td><td class="num ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-bad' : ''}">${p.type === 'SERVICE' ? '—' : fmt.qty(p.stock - inCart(p.id))}</td></tr>`)}</tbody></table></div>`;
-            return html`<div class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">${list.map((p, k) => {
+            return html`<div class="@container"><div class="grid grid-cols-2 gap-3 @lg:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-5 @7xl:grid-cols-6">${list.map((p, k) => {
                 const left2 = p.type === 'SERVICE' ? null : Calc.q3(p.stock - inCart(p.id));
                 const out = left2 !== null && left2 <= 0;
                 const n = cart.lines.filter(l => l.productId === p.id).length;
@@ -99,11 +113,12 @@ HP.page('/pos', {
                   <div class="flex flex-1 flex-col p-3"><div class="line-clamp-2 text-sm font-semibold uppercase ${out ? 'text-faint' : ''}">${p.name}</div>
                     <div class="mt-0.5 truncate text-[11px] uppercase text-muted">${p.parentId ? '—' : p.category || ' '}</div>
                     <div class="mt-auto pt-2 font-bold ${out ? 'text-faint' : ''}">${fmt.money(basePrice(p))}</div></div></button>`;
-            })}</div>`;
+            })}</div></div>`;
         }
         const refreshProducts = () => { const box = left.querySelector('[data-products]'); if (box) box.innerHTML = String(productsHtml(filtered())); };
 
         function drawRight() {
+            if (sel >= cart.lines.length) sel = cart.lines.length - 1;
             const tt = totals();
             drawCartBar(tt);
             const credit = cart.mode === 'CREDIT';
@@ -113,15 +128,15 @@ HP.page('/pos', {
                 <div class="flex items-center gap-1">${has ? html`<button class="btn btn-sm btn-ghost" data-hold>${icon('pause')}${t('Hold')}</button><button class="btn btn-sm btn-ghost" data-estimate>${icon('printer')}Print Estimate</button><button class="btn-icon !w-8 !h-8 border-0 !text-rose-600" data-clear aria-label="Clear cart">${icon('trash')}</button>` : ''}
                 <button class="btn-icon !w-8 !h-8" data-settings aria-label="POS settings">${icon('settings')}</button></div></div>
               <div class="px-5 pt-2">${credit ? html`<span class="badge border-amber-300 bg-amber-50 text-amber-700">${cart.customer ? `Credit (Udhar) — ${cart.customer.name}` : 'Credit (Udhar) — no customer'}</span>` : html`<span class="badge badge-gray">Walk-in</span>`}</div>
-              <div class="flex items-center justify-between gap-2 px-5 pt-3"><span class="text-xs text-muted">${t('Prices for the whole bill')}</span>${ui.seg('price', [['RETAIL', t('Retail')], ['WHOLESALE', t('Wholesale')]], billMode())}</div>
-              <div class="px-5 pt-3">${ui.seg('mode', [['WALKIN', t('Walk-in Customer')], ['CREDIT', t('Credit (Udhar)')]], cart.mode)}</div>
-              <div class="px-5 pt-3">${credit ? html`<div class="relative"><input class="input pe-10" placeholder="Customer…" data-cust value="${cart.customer ? cart.customer.name : ''}" autocomplete="off"><span class="kbd absolute end-2 top-2.5">F2</span></div>
+              <div class="flex items-center justify-between gap-2 px-5 pt-3"><span class="text-xs text-muted">${t('Prices for the whole bill')}</span><span class="flex items-center gap-1">${ui.seg('price', [['RETAIL', t('Retail')], ['WHOLESALE', t('Wholesale')]], billMode())}${kbd('F2')}</span></div>
+              <div class="flex items-center gap-1 px-5 pt-3"><div class="min-w-0 flex-1">${ui.seg('mode', [['WALKIN', t('Walk-in Customer')], ['CREDIT', t('Credit (Udhar)')]], cart.mode)}</div>${kbd('F3')}</div>
+              <div class="px-5 pt-3">${credit ? html`<div class="relative"><input class="input pe-10" placeholder="Customer…" data-cust value="${cart.customer ? cart.customer.name : ''}" autocomplete="off"><span class="kbd absolute end-2 top-2.5">F3</span></div>
                   ${cart.customer ? html`<div class="mt-1.5 flex items-center justify-between text-xs"><span class="text-muted">${cart.customer.phone || ''}</span><span>Balance <b class="${cart.customer.balance > 0 ? 'text-warn' : ''}">${fmt.money(cart.customer.balance)}</b>${cart.customer.creditLimit ? html` · limit ${fmt.money(cart.customer.creditLimit)}` : ''}</span></div>
                   <div class="mt-1.5 flex gap-2"><button class="btn btn-sm btn-outline" data-recvcust>${icon('handCoins')}Receive udhaar</button><button class="btn btn-sm btn-ghost" data-promcust>${icon('calendar')}Promise</button></div>${cart.customer.notes ? html`<div class="mt-1 rounded-lg bg-amber-50 px-2 py-1 text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-200">${icon('info', 'w-3.5 h-3.5 inline')} ${cart.customer.notes}</div>` : ''}` : ''}
                   <button class="mt-1.5 text-xs font-medium text-accent" data-newcust>+ Add Credit Customer</button>`
                 : html`<label class="label">${t('Customer name (receipt only)')}</label><input class="input" data-cname value="${cart.customerName}">`}</div>
               <div class="mt-3 min-h-[96px] flex-1 overflow-y-auto thin-scroll border-t border-line px-5 py-1" data-lines>
-                ${has ? cart.lines.map((l, i) => html`<div class="border-b border-line-soft py-2.5">
+                ${has ? cart.lines.map((l, i) => html`<div class="-mx-2 border-b border-line-soft px-2 py-2.5 ${i === sel ? 'rounded-lg bg-accent-soft outline-2 outline-accent' : ''}" data-line="${i}" ${i === sel ? raw('data-sel') : ''}>
                     <div class="flex items-start gap-2"><div class="min-w-0 flex-1"><div class="line-clamp-2 text-sm font-semibold leading-snug" title="${l.name}">${l.name}</div>${l.variantLabel || l.serial ? html`<div class="truncate text-xs text-muted">${l.variantLabel}${l.serial ? ` S/N ${l.serial}` : ''}</div>` : ''}</div>
                       <div class="flex items-center gap-1"><button class="btn-icon !h-7 !w-7" data-dec="${i}" aria-label="Less">${icon('minus', 'w-3.5 h-3.5')}</button>
                         <div class="w-14 text-center"><div class="text-sm font-semibold tabular-nums">${fmt.qty(l.qty)}</div>${l.unitName ? html`<div class="text-[10px] leading-none text-muted">${l.unitName}</div>` : ''}</div>
@@ -133,14 +148,15 @@ HP.page('/pos', {
                     <div class="mt-1 flex items-center justify-between"><button class="text-[11px] text-muted hover:text-ink" data-note="${i}">+ Note / discount</button><span class="text-[11px] text-muted">${fmt.money(l.price)} each${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) && !l.custom ? ' · wholesale' : ''}${l.custom ? ' · own price' : ''}${l.lineDiscount ? ` · disc ${fmt.money(l.lineDiscount)}` : ''}${l.note ? ` · ${l.note}` : ''}${cart.customer && lastPrices[`${l.productId}:${l.unitId || ''}`] ? html` · <button class="text-accent" data-lastrate="${i}" title="Use this customer's last rate">last ${fmt.money(lastPrices[`${l.productId}:${l.unitId || ''}`].price)}</button>` : ''}</span></div></div>`)
                 : html`<div class="flex h-full min-h-[120px] items-center justify-center text-sm text-muted">${t('Tap a product to begin')}</div>`}
               </div>
+              ${has && !touchOnly ? html`<div class="hidden border-t border-line-soft px-5 py-1.5 text-[11px] text-muted md:block">${kbd('↑')}${kbd('↓')} ${t('select item')} · ${kbd('+')}${kbd('−')} ${t('quantity')} · ${kbd('Del')} ${t('remove')} · ${kbd('Esc')} ${t('cancel sale')}</div>` : ''}
               <div class="border-t border-line px-5 py-2.5 space-y-1.5 text-sm">
                 <div class="flex justify-between"><span class="text-muted">${t('Subtotal')}</span><span class="tabular-nums">${fmt.money(tt.subtotal)}</span></div>
-                <div class="flex items-center justify-between gap-3"><span class="text-muted">${t('Discount')}</span><div class="flex items-center gap-2"><div class="seg !p-0.5" data-seg="dtype"><button data-v="PERCENT" class="${cart.discountType === 'PERCENT' ? 'on' : ''} !h-6 !px-2">%</button><button data-v="AMOUNT" class="${cart.discountType === 'AMOUNT' ? 'on' : ''} !h-6 !px-2">Rs</button></div><input class="input h-8 w-24 text-right" type="number" min="0" step="0.01" placeholder="0" data-disc value="${cart.discountValue}"></div></div>
+                <div class="flex items-center justify-between gap-3"><span class="text-muted">${t('Discount')}${kbd('F8', 'ms-1')}</span><div class="flex items-center gap-2"><div class="seg !p-0.5" data-seg="dtype"><button data-v="PERCENT" class="${cart.discountType === 'PERCENT' ? 'on' : ''} !h-6 !px-2">%</button><button data-v="AMOUNT" class="${cart.discountType === 'AMOUNT' ? 'on' : ''} !h-6 !px-2">Rs</button></div><input class="input h-8 w-24 text-right" type="number" min="0" step="0.01" placeholder="0" data-disc value="${cart.discountValue}"></div></div>
                 <div class="flex justify-between"><button class="flex items-center gap-1 text-muted hover:text-ink" data-taxes>${t('Tax')} ${icon('chevronDown', 'w-3.5 h-3.5')}</button><span class="tabular-nums">${fmt.money(tt.tax)}</span></div>
                 <div class="flex items-center justify-between pt-1"><span class="text-xl font-bold text-accent">${t('Total')}</span><span class="text-2xl font-bold text-accent tabular-nums">${fmt.money(tt.total)}</span></div>
               </div>
               <div class="mx-5 rounded-lg bg-surface-2 p-3">
-                <div class="mb-2 flex items-center justify-between"><span class="text-sm font-semibold">Payment</span><button class="rounded-full border px-2.5 py-0.5 text-xs font-medium ${cart.split ? 'border-slate-800 bg-slate-800 text-white' : 'border-line bg-surface'}" data-split>${t('Split Payment')}</button></div>
+                <div class="mb-2 flex items-center justify-between"><span class="text-sm font-semibold">${t('Payment')}${kbd('F9', 'ms-1')}</span><button class="rounded-full border px-2.5 py-0.5 text-xs font-medium ${cart.split ? 'border-slate-800 bg-slate-800 text-white' : 'border-line bg-surface'}" data-split>${t('Split Payment')}</button></div>
                 ${cart.split ? html`<div class="space-y-2">${['CASH', 'CARD', 'BANK'].map(mth => html`<div class="flex items-center gap-2"><span class="w-14 text-sm">${t(mth === 'CASH' ? 'Cash' : mth === 'CARD' ? 'Card' : 'Bank')}</span><input class="input h-9 text-right" type="number" min="0" step="0.01" placeholder="0" data-splitamt="${mth}" value="${cart.splitAmounts[mth]}"></div>`)}</div>`
                 : html`${cart.payments.map((p, i) => html`<div class="mb-2 flex items-center gap-2"><select class="input h-9 w-28" data-pmethod="${i}">${['CASH', 'CARD', 'BANK'].map(mth => html`<option value="${mth}" ${p.method === mth ? raw('selected') : ''}>${t(mth === 'CASH' ? 'Cash' : mth === 'CARD' ? 'Card' : 'Bank')}</option>`)}</select><input class="input h-9 text-right" type="number" min="0" step="0.01" placeholder="0" data-pamt="${i}" value="${p.amount}">${i ? html`<button class="btn-icon !h-9 !w-9" data-prm="${i}" aria-label="Remove payment">${icon('x')}</button>` : ''}</div>`)}
                   ${cart.payments.length < 3 ? html`<button class="text-xs text-muted hover:text-ink" data-addpay>+ Add Payment</button>` : ''}`}
@@ -152,9 +168,9 @@ HP.page('/pos', {
               </div>
               <div class="flex flex-wrap gap-2 px-5 pt-2">${[['exact', 'Exact'], [50000, 'Rs 500.00'], [100000, 'Rs 1,000.00'], [500000, 'Rs 5,000.00']].map(([v, l]) => html`<button class="rounded-full bg-surface-2 px-3 py-1 text-xs font-semibold hover:bg-line" data-tender="${v}">${l}</button>`)}</div>
               <div class="grid grid-cols-[1fr_1fr_2fr] gap-2 px-5 pb-4 pt-3">
-                <button class="btn btn-outline h-14" data-hold ${has ? '' : raw('disabled')}>${t('Hold')}</button>
-                <button class="btn btn-outline h-14 !whitespace-normal leading-tight" data-estimate ${has ? '' : raw('disabled')}>Print<br>Estimate</button>
-                <button class="btn btn-primary h-14 text-base" data-charge ${has && !busy ? '' : raw('disabled')}>${busy ? ui.spinner('w-5 h-5 text-white') : ''}${t('Charge')} ${fmt.money(tt.total)}<span class="kbd ms-1 !bg-white/20 !text-white !border-white/30">F9</span></button>
+                <button class="btn btn-outline h-14 flex-col !gap-0" data-hold ${has ? '' : raw('disabled')}>${t('Hold')}${kbd('F4', 'mt-0.5')}</button>
+                <button class="btn btn-outline h-14 flex-col !gap-0 !whitespace-normal leading-tight" data-estimate ${has ? '' : raw('disabled')}><span>Print Estimate</span>${kbd('F10', 'mt-0.5')}</button>
+                <button class="btn btn-primary h-14 text-base" data-charge title="F12 / Ctrl + Enter" ${has && !busy ? '' : raw('disabled')}>${busy ? ui.spinner('w-5 h-5 text-white') : ''}${t('Charge')} ${fmt.money(tt.total)}<span class="kbd ms-1 !bg-white/20 !text-white !border-white/30">F12</span></button>
               </div>`);
             // the price switch above the products shows the same as the bill's (a wholesale customer, W buttons)
             left.querySelectorAll('[data-seg=price] button').forEach(b => b.classList.toggle('on', b.dataset.v === billMode()));
@@ -178,8 +194,8 @@ HP.page('/pos', {
             if (p.type !== 'SERVICE' && !boot.pos.allowNegativeStock && Calc.q3(p.stock - inCart(p.id) - qty / factor) < 0) { ui.toast(`Not enough stock of "${p.name}".`, 'error'); return; }
             if (p.type !== 'SERVICE' && Calc.q3(p.stock - inCart(p.id) - qty / factor) < 0) ui.toast(`"${p.name}" is out of stock — selling anyway (stock goes negative).`, 'info');
             const same = !serial && cart.lines.find(l => l.productId === p.id && (l.unitId || null) === unitId && !l.weighed && lineMode(l) === cart.priceMode);
-            if (same && price === undefined) same.qty = Calc.q3(same.qty + qty);
-            else cart.lines.push({ key: uuid(), productId: p.id, name: p.name, variantLabel: p.variantLabel, unitId, unitName, factor, qty: Calc.q3(qty), price: price ?? unitPrice(p, unitId), pm: cart.priceMode, taxRate: p.taxRate, lineDiscount: 0, note: '', serial: serial || '', weighed: price !== undefined || qty % 1 !== 0 });
+            if (same && price === undefined) { same.qty = Calc.q3(same.qty + qty); sel = cart.lines.indexOf(same); }
+            else { sel = cart.lines.length; cart.lines.push({ key: uuid(), productId: p.id, name: p.name, variantLabel: p.variantLabel, unitId, unitName, factor, qty: Calc.q3(qty), price: price ?? unitPrice(p, unitId), pm: cart.priceMode, taxRate: p.taxRate, lineDiscount: 0, note: '', serial: serial || '', weighed: price !== undefined || qty % 1 !== 0 }); }
             // the search box is not redrawn: the cursor stays in it, ready for the next scan
             refreshProducts(); drawRight();
         }
@@ -333,7 +349,7 @@ HP.page('/pos', {
         async function charge() {
             if (busy || !cart.lines.length) return;
             const tt = totals();
-            if (cart.mode === 'CREDIT' && !cart.customer) { ui.toast('Choose the credit (udhar) customer first (F2).', 'error'); right.querySelector('[data-cust]')?.focus(); return; }
+            if (cart.mode === 'CREDIT' && !cart.customer) { ui.toast('Choose the credit (udhar) customer first (F3).', 'error'); right.querySelector('[data-cust]')?.focus(); return; }
             if (cart.mode === 'WALKIN' && tt.due > 0) {
                 // nothing typed: a walk-in sale is taken as exact cash
                 if (!tt.tendered && !cart.split) { cart.payments = [{ method: 'CASH', amount: (tt.total / 100).toFixed(2) }]; }
@@ -443,8 +459,44 @@ HP.page('/pos', {
             return false;
         }
 
+        // ── actions shared by the buttons and the keyboard ──
+        function setBillPrice(v) { P.wholesale = v === 'WHOLESALE'; savePrefs(P); setAll(v); draw(); ui.toast(v === 'WHOLESALE' ? t('Wholesale prices for every item of this bill') : t('Retail prices for every item of this bill'), 'info'); }
+        function setMode(v) { cart.mode = v; if (v === 'WALKIN') { cart.customer = null; customerPrices(); refreshProducts(); } drawRight(); if (v === 'CREDIT') right.querySelector('[data-cust]')?.focus(); }
+        const focusBox = sel2 => { const i = right.querySelector(sel2); if (i) { i.scrollIntoView({ block: 'nearest' }); i.focus(); try { i.select(); } catch { } } };
+        const focusPaid = () => focusBox(cart.split ? '[data-splitamt="CASH"]' : '[data-pamt="0"]');
+        // the picked bill line: ↑ ↓ move, + − change its quantity, Delete removes it
+        function moveSel(step) {
+            if (!cart.lines.length) return;
+            sel = sel < 0 ? (step > 0 ? 0 : cart.lines.length - 1) : Math.max(0, Math.min(cart.lines.length - 1, sel + step));
+            drawRight();
+            right.querySelector('[data-sel]')?.scrollIntoView({ block: 'nearest' });
+        }
+        function bumpSel(step) {
+            if (!cart.lines.length) return;
+            if (sel < 0) sel = cart.lines.length - 1;
+            const l = cart.lines[sel];
+            if (l.serial) return ui.toast(t('A serial / IMEI item is sold one at a time.'), 'info');
+            if (step < 0 && l.qty <= 1) return ui.toast(t('Press Delete to remove the item.'), 'info');
+            l.qty = Calc.q3(l.qty + step);
+            draw();
+        }
+        function removeSel() {
+            if (!cart.lines.length) return;
+            if (sel < 0) sel = cart.lines.length - 1;
+            cart.lines.splice(sel, 1);
+            draw();
+        }
+        async function cancelSale() {
+            if (!cart.lines.length || document.querySelector('#overlay-root .modal, #overlay-root .drawer')) return;
+            await new Promise(r => setTimeout(r)); // the Esc that asked must not reach "Esc closes the top window" and shut this one
+            if (!(await ui.confirm({ title: t('Cancel this sale?'), message: t('Every item is removed from the bill.'), ok: t('Cancel sale'), danger: true }))) return focusSearch();
+            cart = fresh(); sel = -1; draw(); focusSearch();
+        }
+
         // ── events ──
         el.addEventListener('click', async e => {
+            const ln = e.target.closest('[data-line]');
+            if (ln && sel !== +ln.dataset.line) { sel = +ln.dataset.line; if (!e.target.closest('button')) { drawRight(); return; } }
             const b = e.target.closest('button, [data-add]');
             if (!b) return;
             const d = b.dataset;
@@ -452,10 +504,11 @@ HP.page('/pos', {
             if (d.cat) { cat = d.cat; drawLeft(); return; }
             if (b.closest('[data-camscan]')) { HP.native.scan().then(code => { if (code && scan(code)) refreshProducts(); }).catch(err => ui.fail(err)); return; }
             if (b.closest('[data-seg=view]') && d.v) { P.view = d.v; savePrefs(P); drawLeft(); return; }
-            if (b.closest('[data-seg=price]') && d.v) { P.wholesale = d.v === 'WHOLESALE'; savePrefs(P); setAll(d.v); draw(); ui.toast(d.v === 'WHOLESALE' ? t('Wholesale prices for every item of this bill') : t('Retail prices for every item of this bill'), 'info'); return; }
+            if (b.closest('[data-seg=price]') && d.v) return setBillPrice(d.v);
+            if (d.navtoggle !== undefined) { P.navHidden = !navHidden(); savePrefs(P); HP.shell.setNavHidden(P.navHidden); drawLeft(); return; }
             if (d.recvcust !== undefined && cart.customer) return HP.khata.receiveDialog(cart.customer, r => { cart.customer.balance = r.balance; drawRight(); });
             if (d.promcust !== undefined && cart.customer) return HP.khata.promiseDialog(cart.customer, () => ui.toast('Promise saved'));
-            if (b.closest('[data-seg=mode]') && d.v) { cart.mode = d.v; if (d.v === 'WALKIN') { cart.customer = null; customerPrices(); refreshProducts(); } drawRight(); if (d.v === 'CREDIT') right.querySelector('[data-cust]')?.focus(); return; }
+            if (b.closest('[data-seg=mode]') && d.v) return setMode(d.v);
             if (b.closest('[data-seg=dtype]') && d.v) { cart.discountType = d.v; drawRight(); return; }
             if (d.held !== undefined) return heldDrawer();
             if (d.inc !== undefined) { const l = cart.lines[+d.inc]; if (l.serial) return; l.qty = Calc.q3(l.qty + 1); draw(); return; }
@@ -479,26 +532,40 @@ HP.page('/pos', {
             if (d.charge !== undefined) return charge();
             if (d.hold !== undefined) return hold();
             if (d.estimate !== undefined) return estimate();
-            if (d.clear !== undefined) { if (await ui.confirm({ title: 'Clear the cart?', ok: 'Clear', danger: true })) { cart = fresh(); draw(); } return; }
+            if (d.clear !== undefined) { if (await ui.confirm({ title: 'Clear the cart?', ok: 'Clear', danger: true })) { cart = fresh(); sel = -1; draw(); } return; }
             if (d.newcust !== undefined) return newCustomer();
             if (d.settings !== undefined) return posSettings();
             if (d.taxes !== undefined) return taxesPopover(b);
         });
         el.addEventListener('input', e => {
             const d = e.target.dataset;
-            if (d.search !== undefined) { q = e.target.value.replace(/^\s*\d+(\.\d+)?\s*[*xX×]\s*/, ''); hi = -1; refreshProducts(); return; }
+            if (d.search !== undefined) { q = e.target.value.replace(/^\s*\d+(\.\d+)?\s*[*xX×]\s*/, ''); hi = -1; clearTimeout(searchTimer); searchTimer = setTimeout(refreshProducts, 120); return; }
             if (d.cname !== undefined) { cart.customerName = e.target.value; return; }
             if (d.disc !== undefined) { cart.discountValue = e.target.value; updateTotalsOnly(); return; }
             if (d.pamt !== undefined) { cart.payments[+d.pamt].amount = e.target.value; updateTotalsOnly(); return; }
             if (d.splitamt !== undefined) { cart.splitAmounts[d.splitamt] = e.target.value; updateTotalsOnly(); }
         });
         el.addEventListener('change', e => { if (e.target.dataset.pmethod !== undefined) { cart.payments[+e.target.dataset.pmethod].method = e.target.value; drawRight(); } });
-        // search box: ↓ ↑ walk through the results, Enter adds the one picked (or the scanned / typed code), Esc clears
+        // search box: ↓ ↑ walk through the results, Enter adds the one picked (or the scanned / typed code), Esc clears.
+        // With the box empty, ↑ ↓ pick a line of the bill, + − change its quantity, Delete removes it, Esc cancels the sale.
+        // Enter in the Discount box goes to the Paid box; Enter in the Paid box completes the sale.
         el.addEventListener('keydown', e => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) return; // Ctrl + Enter: complete the sale (below)
+            if (e.key === 'Enter' && e.target.matches('[data-pamt], [data-splitamt]')) { e.preventDefault(); charge(); return; }
+            if (e.key === 'Enter' && e.target.matches('[data-disc]')) { e.preventDefault(); focusPaid(); return; }
             if (!e.target.matches('[data-search]')) return;
+            if (document.querySelector('#overlay-root .modal, #overlay-root .drawer')) return; // a window is open in front: its keys are its own
             const box = e.target;
-            const clear = () => { q = ''; hi = -1; box.value = ''; refreshProducts(); };
+            const empty = !box.value.trim();
+            const clear = () => { clearTimeout(searchTimer); q = ''; hi = -1; box.value = ''; refreshProducts(); };
+            if (empty && cart.lines.length) {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); moveSel(e.key === 'ArrowDown' ? 1 : -1); return; }
+                if (e.key === '+' || e.key === '-') { e.preventDefault(); bumpSel(e.key === '+' ? 1 : -1); return; }
+                if (e.key === 'Delete') { e.preventDefault(); removeSel(); return; }
+                if (e.key === 'Escape' && hi < 0) { e.preventDefault(); pendingQty = null; cancelSale(); return; }
+            }
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                clearTimeout(searchTimer);
                 const list = filtered();
                 if (!list.length) return;
                 e.preventDefault();
@@ -527,18 +594,41 @@ HP.page('/pos', {
             drawRight();
             if (key) { const again = right.querySelector(`[data-${key.replace(/[A-Z]/g, m => '-' + m.toLowerCase())}="${val}"]`) || right.querySelector(`[data-${key}]`); if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch { } } }
         }
-        // keyboard: F1 search, F2 customer, F9 charge; a hardware scanner typing fast anywhere adds the product
-        let buf = '', last = 0;
+        // keyboard: F1 search · F2 retail / wholesale · F3 walk-in / credit · F4 hold · F5 held sales · F8 discount · F9 paid ·
+        // F10 estimate · F12 or Ctrl + Enter complete the sale. A hardware scanner typing fast anywhere adds the product.
+        let buf = '', last = 0, searchTimer = null;
+        const FKEYS = new Set(['F1', 'F2', 'F3', 'F4', 'F5', 'F8', 'F9', 'F10', 'F12']);
         const onKey = e => {
             if (!document.body.contains(el)) return;
-            // a window (customer form, weighing, receipt …) is open: F1 / F2 / F9 must not act on the sale behind it
-            if (['F1', 'F2', 'F9'].includes(e.key) && document.querySelector('#overlay-root .modal, #overlay-root .drawer')) { e.preventDefault(); return; }
-            if (e.key === 'F1') { e.preventDefault(); left.querySelector('[data-search]')?.focus(); return; }
-            if (e.key === 'F2') { e.preventDefault(); if (cart.mode !== 'CREDIT') { cart.mode = 'CREDIT'; drawRight(); } right.querySelector('[data-cust]')?.focus(); return; }
-            if (e.key === 'F9') { e.preventDefault(); charge(); return; }
-            const typing = e.target.matches('input, textarea, select');
-            if (typing || document.querySelector('#overlay-root .modal, #overlay-root .drawer')) return;
+            const overlay = document.querySelector('#overlay-root .modal, #overlay-root .drawer');
+            const complete = e.key === 'Enter' && (e.ctrlKey || e.metaKey);
+            if (FKEYS.has(e.key) || complete) {
+                e.preventDefault(); // F5 must not reload the page, F10 not open the menu, F12 not open the developer tools
+                // a window (customer form, weighing, receipt …) is open: the keys must not act on the sale behind it
+                if (overlay || e.repeat) return;
+                if (e.key === 'F1') left.querySelector('[data-search]')?.focus();
+                else if (e.key === 'F2') setBillPrice(billMode() === 'WHOLESALE' ? 'RETAIL' : 'WHOLESALE');
+                else if (e.key === 'F3') setMode(cart.mode === 'CREDIT' ? 'WALKIN' : 'CREDIT');
+                else if (e.key === 'F4') hold();
+                else if (e.key === 'F5') heldDrawer();
+                else if (e.key === 'F8') focusBox('[data-disc]');
+                else if (e.key === 'F9') focusPaid();
+                else if (e.key === 'F10') estimate();
+                else charge(); // F12, Ctrl + Enter
+                return;
+            }
+            const typing = e.target.matches && e.target.matches('input, textarea, select');
+            if (overlay) return;
             const now = Date.now();
+            // not in a box (e.g. after a click on the bill): ↑ ↓ + − Delete act on the picked bill line, Esc cancels the sale
+            // (a "-" inside a code a scanner is typing fast stays part of the code)
+            if (!typing && cart.lines.length && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); moveSel(e.key === 'ArrowDown' ? 1 : -1); return; }
+                if ((e.key === '+' || e.key === '-') && now - last > 80) { e.preventDefault(); bumpSel(e.key === '+' ? 1 : -1); return; }
+                if (e.key === 'Delete') { e.preventDefault(); removeSel(); return; }
+                if (e.key === 'Escape') { e.preventDefault(); cancelSale(); return; }
+            }
+            if (typing) return;
             if (e.key === 'Enter') { if (buf.length >= 4 && now - last < 80) { e.preventDefault(); scan(buf); } buf = ''; return; }
             if (e.key.length === 1) { buf = now - last > 80 ? e.key : buf + e.key; last = now; }
         };
@@ -546,6 +636,6 @@ HP.page('/pos', {
         draw();
         if (cart.customer) loadLastPrices(cart.customer.id);
         setTimeout(() => left.querySelector('[data-search]')?.focus(), 50);
-        return () => { document.removeEventListener('keydown', onKey); if (seen) seen.disconnect(); if (custAc) custAc.destroy(); posDraft = cart.lines.length ? cart : null; };
+        return () => { document.removeEventListener('keydown', onKey); clearTimeout(searchTimer); if (HP.shell.setNavHidden) HP.shell.setNavHidden(false); if (seen) seen.disconnect(); if (custAc) custAc.destroy(); posDraft = cart.lines.length ? cart : null; };
     },
 });

@@ -1,7 +1,7 @@
 // Purchases (stock in + vendor khata + payment in one step) and purchase returns (debit notes).
 const express = require('express');
 const { prisma, withTx, ci } = require('../db');
-const { HttpError, str, num, oneOf, date } = require('../lib/http');
+const { HttpError, str, num, bool, oneOf, date } = require('../lib/http');
 const { B, N, paisa } = require('../lib/money');
 const { authenticate, can } = require('../auth');
 const { audit } = require('../audit');
@@ -112,8 +112,11 @@ router.get('/:id', MANAGE, async (req, res) => {
     const serials = await prisma.productSerial.findMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null }, orderBy: { serial: 'asc' } });
     const returns = await prisma.purchaseReturn.findMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null }, orderBy: { date: 'asc' } });
     const vendor = await prisma.party.findFirst({ where: { id: p.vendorId, tenantId: t } });
+    // paid later (Pay due) — the rest of paid was paid with the purchase; the edit form shows only that part
+    const later = await prisma.ledgerEntry.findMany({ where: { tenantId: t, refId: p.id, deletedAt: null, type: 'PAYMENT_OUT' }, select: { debit: true, note: true } });
     res.json({
         ...purchaseView(p),
+        laterPaid: later.filter(isLater).reduce((s, e) => s + N(e.debit), 0),
         vendor: vendor ? { id: vendor.id, name: vendor.name, phone: vendor.phone, address: vendor.address, taxId: vendor.taxId } : null,
         items: items.map(i => ({
             id: i.id, productId: i.productId, name: i.name, type: (products.find(x => x.id === i.productId) || {}).type || 'STANDARD', unitId: i.unitId, unitName: i.unitName,
@@ -124,13 +127,19 @@ router.get('/:id', MANAGE, async (req, res) => {
     });
 });
 
-// ── create a purchase ──
-router.post('/', MANAGE, async (req, res) => {
-    const t = req.user.tenantId;
-    const b = req.body || {};
+// ── create, edit and delete a purchase ──
+// A payment made on a purchase after it was saved (Pay due) has this note; an edit keeps it, a delete takes it back too.
+const LATER = 'Payment for ';
+const isLater = e => String(e.note || '').startsWith(LATER);
+const by = user => ({ userId: user.id, userName: user.name || user.email || '' });
+
+// the purchase form, read and checked (create and edit). prev: the purchase being edited (its date is kept when the day is unchanged)
+async function readPurchase(t, b, prev = null) {
     const vendor = await prisma.party.findFirst({ where: { id: str(b.vendorId, 60), tenantId: t, deletedAt: null } });
     if (!vendor || vendor.type !== 'VENDOR') throw new HttpError(400, 'Choose the supplier.');
-    const at = await when(t, b.date);
+    let at;
+    if (prev && (b.date === undefined || b.date === null || b.date === '' || b.date === dates.ymd(prev.date, (await settings.get(t, 'localization')).timezone))) at = prev.date;
+    else at = await when(t, b.date);
     const discountType = oneOf(b.discountType || undefined, ['AMOUNT', 'PERCENT'], 'Discount type', 'AMOUNT');
     const discountValue = discountType === 'PERCENT' ? num(b.discountValue, 'Discount %', { max: 100 }) : paisa(b.discountValue, 'Discount');
     const taxRate = num(b.taxRate, 'Tax %', { max: 100 });
@@ -170,15 +179,6 @@ router.post('/', MANAGE, async (req, res) => {
     // a serial can be in stock once
     const allSerials = lines.flatMap(l => l.serials.map(s => ({ s, pid: l.p.id })));
     if (new Set(allSerials.map(x => x.pid + ':' + x.s.toLowerCase())).size !== allSerials.length) throw new HttpError(400, 'The same serial number appears on two lines.');
-    const serialsFree = async db => {
-        for (const l of lines.filter(x => x.serials.length)) {
-            const have = await db.productSerial.findMany({ where: { tenantId: t, productId: l.p.id, deletedAt: null, status: 'IN_STOCK' }, select: { serial: true } });
-            const set = new Set(have.map(h => h.serial.toLowerCase()));
-            const dupe = l.serials.find(s => set.has(s.toLowerCase()));
-            if (dupe) throw new HttpError(400, `Serial "${dupe}" of "${l.p.name}" is already in stock.`);
-        }
-    };
-    await serialsFree(prisma);
 
     const bill = totals(lines, { discountType, discountValue, taxRate });
     if (!(bill.total <= 1e15)) throw new HttpError(400, 'The purchase total is too large.');
@@ -186,42 +186,196 @@ router.post('/', MANAGE, async (req, res) => {
     lines.forEach((l, i) => { const x = bill.lines[i]; l.costPerBase = Calc.round(l.cost * l.factor * (x.gross > 0 ? x.net / x.gross : 1)); });
     const paid = paisa(b.paid, 'Amount paid');
     if (paid > bill.total) throw new HttpError(400, `Amount paid (${rs(paid)}) is more than the total (${rs(bill.total)}).`);
-    const due = bill.total - paid;
-    const { purchasePrefix } = await settings.get(t, 'numbering');
+    return { vendor, at, discountType, discountValue, taxRate, paymentMethod, accountId, note, lines, bill, paid };
+}
 
-    const saved = await withTx(t, async tx => {
-        await serialsFree(tx); // again under the client's lock: two screens cannot both bring in the same serial
-        const number = await numbering.number(tx, t, 'purchase', purchasePrefix || 'PUR-');
-        const acct = paid > 0 ? await treasury.accountFor(tx, t, paymentMethod, accountId)
-            : accountId && (await tx.account.findFirst({ where: { id: accountId, tenantId: t, deletedAt: null }, select: { id: true } })) ? accountId : null;
-        const pur = await tx.purchase.create({ data: {
-            tenantId: t, number, date: at, vendorId: vendor.id, vendorName: vendor.name, subtotal: B(bill.subtotal), discountType, discountValue,
-            discount: B(bill.discount), taxRate, tax: B(bill.tax), total: B(bill.total), paid: B(paid), due: B(due), paymentMethod, accountId: acct,
-            status: statusOf(bill.total, paid, due), note, userId: req.user.id, userName: req.user.name || req.user.email,
+// serials being brought in must not be in stock already (except: those of the purchase being edited, which it replaces)
+async function serialsFree(db, t, lines, except = null) {
+    for (const l of lines.filter(x => x.serials.length)) {
+        const have = await db.productSerial.findMany({ where: { tenantId: t, productId: l.p.id, deletedAt: null, status: 'IN_STOCK' }, select: { serial: true, purchaseId: true } });
+        const set = new Set(have.filter(h => !except || h.purchaseId !== except).map(h => h.serial.toLowerCase()));
+        const dupe = l.serials.find(s => set.has(s.toLowerCase()));
+        if (dupe) throw new HttpError(400, `Serial "${dupe}" of "${l.p.name}" is already in stock.`);
+    }
+}
+
+// writes a purchase and all it moves: the row (new, or prev updated in place: same id, number and createdAt), its lines,
+// stock in, serials, the vendor's khata (the bill and what was paid with it) and the paying account.
+// laterPaid: payments made on it afterwards (an edit keeps them; they count in paid).
+async function writePurchase(tx, t, user, d, prev = null, laterPaid = 0) {
+    const { vendor, at, lines, bill, paid } = d;
+    const number = prev ? prev.number : await numbering.number(tx, t, 'purchase', (await settings.get(t, 'numbering', tx)).purchasePrefix || 'PUR-');
+    const acct = paid > 0 ? await treasury.accountFor(tx, t, d.paymentMethod, d.accountId)
+        : d.accountId && (await tx.account.findFirst({ where: { id: d.accountId, tenantId: t, deletedAt: null }, select: { id: true } })) ? d.accountId : null;
+    const allPaid = paid + laterPaid, due = bill.total - allPaid;
+    const data = {
+        date: at, vendorId: vendor.id, vendorName: vendor.name, subtotal: B(bill.subtotal), discountType: d.discountType, discountValue: d.discountValue,
+        discount: B(bill.discount), taxRate: d.taxRate, tax: B(bill.tax), total: B(bill.total), paid: B(allPaid), due: B(due), paymentMethod: d.paymentMethod, accountId: acct,
+        status: statusOf(bill.total, allPaid, due), note: d.note,
+    };
+    const pur = prev ? await tx.purchase.update({ where: { id: prev.id }, data })
+        : await tx.purchase.create({ data: { tenantId: t, number, ...data, userId: user.id, userName: user.name || user.email } });
+    for (let i = 0; i < lines.length; i++) {
+        const l = lines[i];
+        await tx.purchaseItem.create({ data: {
+            tenantId: t, purchaseId: pur.id, productId: l.p.id, name: l.p.name, unitId: l.unitId, unitName: l.unitName, factor: l.factor,
+            qty: l.qty, baseQty: l.baseQty, cost: B(l.cost), total: B(bill.lines[i].total), serials: l.serials.join('\n'),
         } });
-        for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
-            await tx.purchaseItem.create({ data: {
-                tenantId: t, purchaseId: pur.id, productId: l.p.id, name: l.p.name, unitId: l.unitId, unitName: l.unitName, factor: l.factor,
-                qty: l.qty, baseQty: l.baseQty, cost: B(l.cost), total: B(bill.lines[i].total), serials: l.serials.join('\n'),
-            } });
-            // weighted average cost per base unit
-            const prod = await tx.product.findFirst({ where: { id: l.p.id } });
-            const before = Math.max(await stock.level(t, l.p.id, tx), 0);
-            const newCost = before + l.baseQty > 0 ? Calc.round((before * N(prod.cost) + l.baseQty * l.costPerBase) / (before + l.baseQty)) : l.costPerBase;
-            await stock.move(tx, { tenantId: t, productId: l.p.id, qty: l.baseQty, type: 'PURCHASE', unitCost: l.costPerBase, refId: pur.id, refNo: number, date: at, userId: req.user.id });
-            await tx.product.update({ where: { id: l.p.id }, data: { cost: B(newCost) } });
-            if (l.serials.length) await tx.productSerial.createMany({ data: l.serials.map(s => ({ tenantId: t, productId: l.p.id, serial: s, purchaseId: pur.id })) });
+        await stock.move(tx, { tenantId: t, productId: l.p.id, qty: l.baseQty, type: 'PURCHASE', unitCost: l.costPerBase, refId: pur.id, refNo: number, date: at, userId: user.id });
+        if (l.serials.length) await tx.productSerial.createMany({ data: l.serials.map(s => ({ tenantId: t, productId: l.p.id, serial: s, purchaseId: pur.id })) });
+    }
+    await ledger.post(tx, { tenantId: t, partyId: vendor.id, type: 'PURCHASE', credit: bill.total, refId: pur.id, refNo: number, note: `Purchase ${number}`, date: at });
+    if (paid > 0) {
+        await ledger.post(tx, { tenantId: t, partyId: vendor.id, type: 'PAYMENT_OUT', debit: paid, refId: pur.id, refNo: number, note: `Paid with purchase ${number}`, date: at });
+        await treasury.post(tx, { tenantId: t, accountId: acct, type: 'PURCHASE', amount: -paid, partyId: vendor.id, refId: pur.id, refNo: number, note: `Purchase ${number} — ${vendor.name}`, date: at });
+    }
+    return pur;
+}
+
+// a product's cost (per base unit) changed by a purchase, with a line in the Stock & Price history. Sale prices never change.
+async function setCost(tx, t, user, productId, cost, { note, batchId }) {
+    const p = await tx.product.findFirst({ where: { id: productId, tenantId: t }, select: { id: true, name: true, cost: true } });
+    if (!p || N(p.cost) === cost) return;
+    await tx.product.update({ where: { id: p.id }, data: { cost: B(cost) } });
+    await tx.stockPriceLog.create({ data: { tenantId: t, productId: p.id, productName: p.name, field: 'COST', oldPrice: p.cost, newPrice: B(cost), reason: 'PURCHASE', note, batchId, date: new Date(), ...by(user) } });
+}
+
+// after an edit or a delete: a product's cost is the rate of its latest remaining purchase (latest by when the purchase was
+// first saved, so editing an old purchase does not make it the latest). With none left, it gets back the cost it had before
+// this purchase changed it; otherwise it is left as it is.
+async function recost(tx, t, user, productIds, pur, note) {
+    for (const productId of new Set(productIds)) {
+        const item = await tx.purchaseItem.findFirst({
+            where: { tenantId: t, productId, deletedAt: null, purchase: { is: { deletedAt: null } } },
+            orderBy: [{ purchase: { createdAt: 'desc' } }, { createdAt: 'desc' }], select: { purchaseId: true },
+        });
+        let cost = null;
+        if (item) {
+            const m = await tx.stockMovement.findFirst({ where: { tenantId: t, productId, refId: item.purchaseId, type: 'PURCHASE', deletedAt: null }, orderBy: { createdAt: 'desc' }, select: { unitCost: true } });
+            if (m) cost = N(m.unitCost);
+        } else {
+            const first = await tx.stockPriceLog.findFirst({ where: { tenantId: t, productId, batchId: pur.id, field: 'COST', reason: 'PURCHASE', deletedAt: null }, orderBy: { createdAt: 'asc' }, select: { oldPrice: true } });
+            if (first && first.oldPrice !== null) cost = N(first.oldPrice);
         }
-        await ledger.post(tx, { tenantId: t, partyId: vendor.id, type: 'PURCHASE', credit: bill.total, refId: pur.id, refNo: number, note: `Purchase ${number}`, date: at });
-        if (paid > 0) {
-            await ledger.post(tx, { tenantId: t, partyId: vendor.id, type: 'PAYMENT_OUT', debit: paid, refId: pur.id, refNo: number, note: `Paid with purchase ${number}`, date: at });
-            await treasury.post(tx, { tenantId: t, accountId: acct, type: 'PURCHASE', amount: -paid, partyId: vendor.id, refId: pur.id, refNo: number, note: `Purchase ${number} — ${vendor.name}`, date: at });
-        }
+        if (cost !== null) await setCost(tx, t, user, productId, cost, { note, batchId: pur.id });
+    }
+}
+
+// a purchase can be edited or deleted while nothing has happened to its goods: no return against it, every serial still in stock
+async function changeable(tx, t, p, what) {
+    if (await tx.purchaseReturn.count({ where: { tenantId: t, purchaseId: p.id, deletedAt: null } })) throw new HttpError(400, `${p.number} has a purchase return (debit note), so it cannot be ${what}.`);
+    const gone = await tx.productSerial.findFirst({ where: { tenantId: t, purchaseId: p.id, deletedAt: null, status: { not: 'IN_STOCK' } } });
+    if (gone) throw new HttpError(400, `Serial "${gone.serial}" from ${p.number} is no longer in stock, so the purchase cannot be ${what}.`);
+}
+
+// products the change leaves below zero: "name (level)"
+async function belowZero(tx, t, productIds) {
+    if (!productIds.length) return [];
+    const lv = await stock.levels(t, productIds, tx);
+    const short = productIds.filter(id => (lv[id] || 0) < -1e-9);
+    if (!short.length) return [];
+    return (await tx.product.findMany({ where: { id: { in: short } }, select: { id: true, name: true } })).map(p => `${p.name} (${Calc.q3(lv[p.id] || 0)})`);
+}
+
+router.post('/', MANAGE, async (req, res) => {
+    const t = req.user.tenantId;
+    const d = await readPurchase(t, req.body || {});
+    await serialsFree(prisma, t, d.lines);
+    const saved = await withTx(t, async tx => {
+        await serialsFree(tx, t, d.lines); // again under the client's lock: two screens cannot both bring in the same serial
+        const pur = await writePurchase(tx, t, req.user, d);
+        // the latest purchase rate becomes the cost
+        for (const l of d.lines) await setCost(tx, t, req.user, l.p.id, l.costPerBase, { note: `Purchase ${pur.number}`, batchId: pur.id });
         return pur;
     });
-    await audit(req, { action: 'purchases.create', summary: `Purchase ${saved.number} from "${vendor.name}": ${lines.length} line(s), total ${rs(bill.total)}, paid ${rs(paid)}${due ? `, due ${rs(due)}` : ''}` });
-    res.json({ ...purchaseView(saved), itemsCount: lines.length });
+    const due = d.bill.total - d.paid;
+    await audit(req, { action: 'purchases.create', summary: `Purchase ${saved.number} from "${d.vendor.name}": ${d.lines.length} line(s), total ${rs(d.bill.total)}, paid ${rs(d.paid)}${due ? `, due ${rs(due)}` : ''}` });
+    res.json({ ...purchaseView(saved), itemsCount: d.lines.length });
+});
+
+// edit: the same body as create (+ force). Same id, number and createdAt; payments made on it later are kept.
+router.put('/:id', MANAGE, async (req, res) => {
+    const t = req.user.tenantId;
+    const b = req.body || {};
+    const force = bool(b.force) || req.query.force === '1';
+    const prev = await prisma.purchase.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null } });
+    if (!prev) throw new HttpError(404, 'Purchase not found.');
+    const d = await readPurchase(t, b, prev);
+    await serialsFree(prisma, t, d.lines, prev.id);
+    const out = await withTx(t, async tx => {
+        const p = await tx.purchase.findFirst({ where: { id: prev.id, tenantId: t, deletedAt: null } });
+        if (!p) throw new HttpError(404, 'Purchase not found.');
+        await changeable(tx, t, p, 'edited');
+        const now = new Date();
+        const ref = { tenantId: t, refId: p.id, deletedAt: null };
+        const oldItems = await tx.purchaseItem.findMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null } });
+        const entries = await tx.ledgerEntry.findMany({ where: ref });
+        const txns = await tx.accountTxn.findMany({ where: ref });
+        const later = entries.filter(e => e.type === 'PAYMENT_OUT' && isLater(e));
+        const laterTxns = txns.filter(isLater);
+        const laterPaid = later.reduce((s, e) => s + N(e.debit), 0);
+        const tz = (await settings.get(t, 'localization', tx)).timezone;
+        const firstPay = later.map(e => dates.ymd(e.date, tz)).sort()[0];
+        if (firstPay && dates.ymd(d.at, tz) > firstPay) throw new HttpError(400, `${p.number} has a payment dated ${firstPay}: the purchase cannot be dated after it.`);
+        if (d.paid + laterPaid > d.bill.total) throw new HttpError(400, `Paid (${rs(d.paid + laterPaid)}, of which ${rs(laterPaid)} was paid later) would be more than the new total (${rs(d.bill.total)}).`);
+        // undo what the purchase did (except the later payments), then write it again as edited
+        await tx.purchaseItem.updateMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null }, data: { deletedAt: now } });
+        await tx.stockMovement.updateMany({ where: { ...ref, type: 'PURCHASE' }, data: { deletedAt: now } });
+        await tx.productSerial.updateMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null }, data: { deletedAt: now } });
+        const undo = entries.filter(e => !later.includes(e)).map(e => e.id);
+        if (undo.length) await tx.ledgerEntry.updateMany({ where: { id: { in: undo } }, data: { deletedAt: now } });
+        const undoTx = txns.filter(x => !laterTxns.includes(x)).map(x => x.id);
+        if (undoTx.length) await tx.accountTxn.updateMany({ where: { id: { in: undoTx } }, data: { deletedAt: now } });
+        await serialsFree(tx, t, d.lines);
+        const pur = await writePurchase(tx, t, req.user, d, p, laterPaid);
+        if (d.vendor.id !== p.vendorId) { // the later payments go with the purchase to its new supplier
+            if (later.length) await tx.ledgerEntry.updateMany({ where: { id: { in: later.map(e => e.id) } }, data: { partyId: d.vendor.id } });
+            if (laterTxns.length) await tx.accountTxn.updateMany({ where: { id: { in: laterTxns.map(x => x.id) } }, data: { partyId: d.vendor.id } });
+        }
+        // stock the edit takes out must not leave a product below zero unless asked
+        const change = {};
+        for (const i of oldItems) change[i.productId] = (change[i.productId] || 0) - i.baseQty;
+        for (const l of d.lines) change[l.p.id] = (change[l.p.id] || 0) + l.baseQty;
+        if (!force) {
+            const short = await belowZero(tx, t, Object.keys(change).filter(id => change[id] < -1e-9));
+            if (short.length) throw new HttpError(400, `This change to ${p.number} would leave ${short.join(', ')} below zero (the goods were already sold or moved on).`, { code: 'SHORT' });
+        }
+        await recost(tx, t, req.user, [...oldItems.map(i => i.productId), ...d.lines.map(l => l.p.id)], pur, `Purchase ${pur.number} edited`);
+        return { pur, old: p };
+    });
+    const { pur, old } = out;
+    await audit(req, { action: 'purchases.update', summary: `Purchase ${pur.number} edited ("${pur.vendorName}"${old.vendorId !== pur.vendorId ? `, was "${old.vendorName}"` : ''}): ${d.lines.length} line(s), total ${rs(N(old.total))} → ${rs(d.bill.total)}, paid ${rs(N(pur.paid))}${N(pur.due) ? `, due ${rs(N(pur.due))}` : ''}` });
+    res.json({ ...purchaseView(pur), itemsCount: d.lines.length });
+});
+
+// delete: the purchase and all it did go (stock, khata, the money paid on it, its serials); ?force=1 even if stock goes below zero
+router.delete('/:id', MANAGE, async (req, res) => {
+    const t = req.user.tenantId;
+    const force = bool((req.body || {}).force) || req.query.force === '1';
+    const out = await withTx(t, async tx => {
+        const p = await tx.purchase.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null } });
+        if (!p) throw new HttpError(404, 'Purchase not found.');
+        await changeable(tx, t, p, 'deleted');
+        const now = new Date();
+        const ref = { tenantId: t, refId: p.id, deletedAt: null };
+        const ids = [...new Set((await tx.purchaseItem.findMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null }, select: { productId: true } })).map(i => i.productId))];
+        await tx.stockMovement.updateMany({ where: { ...ref, type: 'PURCHASE' }, data: { deletedAt: now } });
+        if (!force) {
+            const short = await belowZero(tx, t, ids);
+            if (short.length) throw new HttpError(400, `Deleting ${p.number} would leave ${short.join(', ')} below zero (the goods were already sold or moved on).`, { code: 'SHORT' });
+        }
+        const back = (await tx.accountTxn.findMany({ where: ref, select: { amount: true } })).reduce((s, x) => s - N(x.amount), 0);
+        await tx.ledgerEntry.updateMany({ where: ref, data: { deletedAt: now } });
+        await tx.accountTxn.updateMany({ where: ref, data: { deletedAt: now } });
+        await tx.purchaseItem.updateMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null }, data: { deletedAt: now } });
+        await tx.productSerial.updateMany({ where: { tenantId: t, purchaseId: p.id, deletedAt: null }, data: { deletedAt: now } });
+        await tx.purchase.update({ where: { id: p.id }, data: { deletedAt: now } });
+        await recost(tx, t, req.user, ids, p, `Purchase ${p.number} deleted`);
+        return { p, back };
+    });
+    const { p, back } = out;
+    await audit(req, { action: 'purchases.delete', summary: `Purchase ${p.number} from "${p.vendorName}" deleted: total ${rs(N(p.total))}${back ? `, ${rs(back)} paid on it back in the account(s)` : ''}` });
+    res.json({ ok: true, id: p.id, number: p.number, moneyBack: back });
 });
 
 // pay (part of) what is still due on a purchase

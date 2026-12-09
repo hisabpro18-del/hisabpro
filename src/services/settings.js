@@ -16,6 +16,9 @@ const DEFAULTS = {
         boldText: false, textSize: 12,
         showShopName: true, // off when the logo already shows the name (only hidden while a logo is printed)
         logoSize: 'M', // logo on thermal receipts: S | M | L
+        // thermal bill items: CLASSIC = name on its own line, "qty | rate  amount" under it; COLUMNS = Item | Qty | Rate | Amount
+        // in one row, the whole name on one line (smaller letters when long), the shop name close under the logo
+        itemLayout: 'CLASSIC',
     },
     numbering: {
         invoicePrefix: 'INV-', purchasePrefix: 'PUR-',

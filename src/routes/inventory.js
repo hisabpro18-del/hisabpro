@@ -501,11 +501,13 @@ router.get('/stock-price', COSTS, async (req, res) => {
             categoryId: p.categoryId, category: p.categoryId && maps.cats[p.categoryId] ? maps.cats[p.categoryId].name : '',
             brandId: p.brandId, brand: p.brandId && maps.brands[p.brandId] ? maps.brands[p.brandId].name : '',
             baseUnit: p.baseUnitId && maps.units[p.baseUnitId] ? maps.units[p.baseUnitId].shortCode : '',
+            baseUnitId: p.baseUnitId, altUnits: parseUnits(p.altUnits),
             stock: p.type === 'SERVICE' ? null : levels[p.id] || 0,
             elsewhere: p.type === 'SERVICE' ? 0 : Calc.q3((levels[p.id] || 0) - (counter[p.id] || 0)), // part of the stock kept in godowns / addas
             retailPrice: N(p.retailPrice), wholesalePrice: p.wholesalePrice === null ? null : N(p.wholesalePrice), cost: N(p.cost), updatedAt: p.updatedAt,
         })),
         vendors,
+        units: Object.values(maps.units).sort((a, b) => a.name.localeCompare(b.name)).map(u => ({ id: u.id, name: u.name, shortCode: u.shortCode })),
         canEdit: Perms.has(req.user, 'inventory.edit'),
     });
 });
@@ -519,8 +521,10 @@ router.get('/stock-price/supplier/:id', COSTS, async (req, res) => {
     res.json(items.map(i => i.productId));
 });
 
-// save changes: [{ productId, retailPrice?, wholesalePrice?, cost? (paisa, wholesale null/0 = none), stock?: { op: ADD | REMOVE | SET, qty } }]
-// Only the fields sent are changed. Up to 500 products per call (the page sends bigger updates in parts).
+// save changes: [{ productId, retailPrice?, wholesalePrice?, cost? (paisa, wholesale null/0 = none), stock?: { op: ADD | REMOVE | SET, qty },
+//   name?, baseUnitId? (null = none), altUnits? ([{ unitId, factor, price }] as on the product form: 1 base unit = factor alternate units) }]
+// Only the fields sent are changed. Up to 500 products per call (the page sends bigger updates in parts). A new name shows at
+// once in the POS, inventory and reports; bills already made keep the name they were printed with.
 router.post('/stock-price/save', EDIT, async (req, res) => {
     const t = req.user.tenantId;
     const b = req.body || {};
@@ -535,6 +539,9 @@ router.post('/stock-price/save', EDIT, async (req, res) => {
         if (c.retailPrice !== undefined) o.retailPrice = paisa(c.retailPrice, `Row ${i + 1} retail price`);
         if (c.wholesalePrice !== undefined) o.wholesalePrice = c.wholesalePrice === null || c.wholesalePrice === '' || Number(c.wholesalePrice) === 0 ? null : paisa(c.wholesalePrice, `Row ${i + 1} wholesale price`);
         if (c.cost !== undefined) o.cost = paisa(c.cost, `Row ${i + 1} cost price`);
+        if (c.name !== undefined) o.name = need(c.name, `Row ${i + 1} name`, 160);
+        if (c.baseUnitId !== undefined) o.baseUnitId = str(c.baseUnitId, 60) || null;
+        if (c.altUnits !== undefined) o.altUnits = c.altUnits; // checked below, against the product's (new) base unit
         if (c.stock) {
             const op = oneOf(String(c.stock.op || '').toUpperCase(), ['ADD', 'REMOVE', 'SET'], `Row ${i + 1} stock change`);
             const qty = Calc.q3(num(c.stock.qty, `Row ${i + 1} stock quantity`, { min: 0, max: 1e9, allowEmpty: false }));
@@ -543,16 +550,20 @@ router.post('/stock-price/save', EDIT, async (req, res) => {
         return o;
     });
     const sums = { RETAIL: 0, WHOLESALE: 0, COST: 0, STOCK: 0 };
+    const renamed = [];
     const result = await withTx(t, async tx => {
+        renamed.length = 0; // (a retried transaction starts again)
         const products = await tx.product.findMany({ where: { tenantId: t, deletedAt: null, id: { in: [...new Set(changes.map(c => c.productId))] } } });
         // a resend of a batch (Apply pressed again after a later part failed) skips the products it already changed
         const done = new Set((await tx.stockPriceLog.findMany({ where: { tenantId: t, batchId, productId: { in: products.map(p => p.id) } }, select: { productId: true } })).map(r => r.productId));
         const byId = Object.fromEntries(products.map(p => [p.id, p]));
+        // units sent must be this shop's
+        const unitIds = new Set((await tx.unit.findMany({ where: { tenantId: t }, select: { id: true } })).map(u => u.id));
         const stockIds = changes.filter(c => c.stock).map(c => c.productId);
         const lv = stockIds.length ? await stock.levels(t, stockIds, tx) : {};
         const logs = [];
         const date = new Date();
-        let updated = 0;
+        let updated = 0, unitsChanged = 0;
         for (const c of changes) {
             const p = byId[c.productId];
             if (!p) throw new HttpError(400, 'A product in the list no longer exists. Reload the page and try again.');
@@ -561,6 +572,17 @@ router.post('/stock-price/save', EDIT, async (req, res) => {
             const data = {};
             for (const [k] of PRICE_FIELDS) if (c[k] !== undefined && (c[k] === null ? p[k] !== null : p[k] === null || N(p[k]) !== c[k])) data[k] = c[k] === null ? null : B(c[k]);
             const plog = priceLogs(p, Object.fromEntries(Object.entries(data).map(([k, v]) => [k, v === null ? null : N(v)])), { tenantId: t, user: req.user, note, batchId, date });
+            // name and units (the same rules as the product form: an alternate unit is never the base unit, each listed once)
+            if (c.name !== undefined && c.name !== p.name) { data.name = c.name; renamed.push(`"${p.name}" → "${c.name}"`); }
+            const base = c.baseUnitId !== undefined ? c.baseUnitId : p.baseUnitId;
+            if (base && !unitIds.has(base)) throw new HttpError(400, `"${p.name}": that base unit no longer exists. Reload the page.`);
+            if (c.baseUnitId !== undefined || c.altUnits !== undefined) {
+                const alt = readAltUnits(c.altUnits !== undefined ? c.altUnits : parseUnits(p.altUnits), base);
+                if (alt.some(u => !unitIds.has(u.unitId))) throw new HttpError(400, `"${p.name}": an alternate unit no longer exists. Reload the page.`);
+                if (base !== p.baseUnitId) data.baseUnitId = base;
+                if (JSON.stringify(alt) !== JSON.stringify(parseUnits(p.altUnits))) data.altUnits = JSON.stringify(alt);
+                if (data.baseUnitId !== undefined || data.altUnits !== undefined) unitsChanged++;
+            }
             if (Object.keys(data).length) { await tx.product.update({ where: { id: p.id }, data }); logs.push(...plog); for (const l of plog) sums[l.field]++; }
             let moved = false;
             if (c.stock) {
@@ -579,10 +601,12 @@ router.post('/stock-price/save', EDIT, async (req, res) => {
             if (Object.keys(data).length || moved) updated++;
         }
         await logRows(tx, logs);
-        return { updated };
+        return { updated, unitsChanged };
     }, { timeout: 120000 });
     if (result.updated) {
         const parts = [['RETAIL', 'retail price'], ['WHOLESALE', 'wholesale price'], ['COST', 'cost price'], ['STOCK', 'stock']].filter(([k]) => sums[k]).map(([k, l]) => `${l} ×${sums[k]}`);
+        if (renamed.length) parts.push(`renamed ${renamed.length > 5 ? `×${renamed.length}` : renamed.join(', ')}`);
+        if (result.unitsChanged) parts.push(`units ×${result.unitsChanged}`);
         await audit(req, { action: 'inventory.stock_price', summary: `Stock & Price Management: ${result.updated} product(s) changed (${parts.join(', ')})${sums.STOCK ? `; reason: ${STOCK_REASONS[reason].toLowerCase()}` : ''}${note ? ` — ${note}` : ''}` });
     }
     res.json({ updated: result.updated, batchId });

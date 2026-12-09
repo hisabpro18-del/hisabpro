@@ -12,6 +12,9 @@ const stock = require('../services/stock');
 const numbering = require('../services/numbering');
 const limits = require('../limits');
 const Calc = require('../../public/js/shared/calc');
+const dates = require('../lib/dates');
+const settings = require('../services/settings');
+const reports = require('../services/reports');
 const { namesMaps, parseUnits } = require('./inventory');
 
 const router = express.Router();
@@ -224,15 +227,125 @@ async function slipsWithLines(t, slips) {
         return slipView(s, locs, lines);
     });
 }
+// from / to: 'YYYY-MM-DD' days of the shop (its time zone), both included; either may be left out
+async function daysWhere(t, q) {
+    const from = q.from ? String(q.from) : '', to = q.to ? String(q.to) : '';
+    if (!from && !to) return null;
+    for (const d of [from, to]) if (d && !dates.isDay(d)) throw new HttpError(400, 'Invalid date.');
+    const tz = (await settings.get(t, 'localization')).timezone || 'Asia/Karachi';
+    return { ...(from ? { gte: dates.startOf(from, tz) } : {}), ...(to ? { lt: dates.startOf(dates.addDays(to, 1), tz) } : {}) };
+}
+// ?at=<locationId>|SHOP · places=GODOWN|ADDA (slips of any place of that kind) · kind=IN|OUT|TRANSFER · from / to · limit
 router.get('/slips', VIEW, async (req, res) => {
     const t = req.user.tenantId;
     const where = { tenantId: t, deletedAt: null };
     const at = String(req.query.at || '');
     if (at === SHOP) where.OR = [{ locationId: null }, { toLocationId: null, kind: 'TRANSFER' }];
     else if (at) where.OR = [{ locationId: at }, { toLocationId: at }];
+    else if (KINDS.includes(req.query.places)) {
+        const ids = (await prisma.location.findMany({ where: { tenantId: t, kind: req.query.places, deletedAt: null }, select: { id: true } })).map(l => l.id);
+        where.OR = [{ locationId: { in: ids } }, { toLocationId: { in: ids } }];
+    }
     if (['IN', 'OUT', 'TRANSFER'].includes(req.query.kind)) where.kind = req.query.kind;
+    const days = await daysWhere(t, req.query);
+    if (days) where.date = days;
     const slips = await prisma.stockSlip.findMany({ where, orderBy: { date: 'desc' }, take: Math.min(Number(req.query.limit) || 100, 500) });
     res.json(await slipsWithLines(t, slips));
+});
+
+// ── godown reports: ?from&to (or preset) · at=<godownId>|ALL ──
+// For each godown × product, in base units: opening (before from), in / out within the range, closing (end of to) and
+// current (now). Also: product-wise totals, godown totals, the movements within the range (Stock In / Stock Out lists)
+// and each day's in / out. Stock in a godown is Σ its movements, as everywhere else; addas are not godowns.
+const REPORT_MOVES = 5000;
+router.get('/report', VIEW, async (req, res) => {
+    const t = req.user.tenantId;
+    const r = await reports.rangeFor(t, req.query);
+    const at = String(req.query.at || 'ALL');
+    const locs = await prisma.location.findMany({ where: { tenantId: t, kind: 'GODOWN', deletedAt: null }, orderBy: { name: 'asc' } });
+    if (at !== 'ALL' && !locs.some(l => l.id === at)) throw new HttpError(400, 'That godown was not found.');
+    const places = at === 'ALL' ? locs : locs.filter(l => l.id === at);
+    const where = { tenantId: t, deletedAt: null, locationId: { in: places.map(l => l.id) } };
+    const within = { gte: r.from, lt: r.to };
+    const sum = w => prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where: { ...where, ...w }, _sum: { qty: true } });
+    const [before, inn, out, closing, now, moves, products, maps] = await Promise.all([
+        sum({ date: { lt: r.from } }), sum({ date: within, qty: { gt: 0 } }), sum({ date: within, qty: { lt: 0 } }), sum({ date: { lt: r.to } }), sum({}),
+        prisma.stockMovement.findMany({ where: { ...where, date: within }, orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], take: 50000,
+            select: { id: true, date: true, productId: true, locationId: true, qty: true, type: true, refId: true, refNo: true, note: true } }),
+        prisma.product.findMany({ where: { tenantId: t, deletedAt: null, type: { notIn: ['SERVICE', 'VARIANT'] } }, select: { id: true, name: true, sku: true, baseUnitId: true } }),
+        namesMaps(t),
+    ]);
+    const prod = Object.fromEntries(products.map(p => [p.id, p]));
+    const unitOf = p => (p.baseUnitId && maps.units[p.baseUnitId] ? maps.units[p.baseUnitId].shortCode : '');
+    const locName = Object.fromEntries(places.map(l => [l.id, l.name]));
+    const q3 = Calc.q3;
+    // godown × product
+    const cells = new Map();
+    const add = (list, field, sign = 1) => {
+        for (const x of list) {
+            if (!prod[x.productId]) continue;
+            const k = `${x.locationId}|${x.productId}`;
+            const c = cells.get(k) || { locationId: x.locationId, productId: x.productId, opening: 0, in: 0, out: 0, closing: 0, current: 0 };
+            c[field] = q3(c[field] + sign * (x._sum.qty || 0));
+            cells.set(k, c);
+        }
+    };
+    add(before, 'opening'); add(inn, 'in'); add(out, 'out', -1); add(closing, 'closing'); add(now, 'current');
+    const FIELDS = ['opening', 'in', 'out', 'closing', 'current'];
+    const rows = [...cells.values()].filter(c => FIELDS.some(f => c[f])).map(c => {
+        const p = prod[c.productId];
+        return { locationId: c.locationId, place: locName[c.locationId] || '', productId: c.productId, name: p.name, sku: p.sku || '', unit: unitOf(p), ...Object.fromEntries(FIELDS.map(f => [f, c[f]])) };
+    }).sort((a, b) => a.place.localeCompare(b.place) || a.name.localeCompare(b.name));
+    // by unit: quantities of different units (CTN, KG …) are never added into one number without saying so
+    const byUnit = list => {
+        const m = {};
+        for (const x of list) if (x.current) m[x.unit] = q3((m[x.unit] || 0) + x.current);
+        return Object.entries(m).map(([unit, qty]) => ({ unit, qty })).sort((a, b) => a.unit.localeCompare(b.unit));
+    };
+    const totalsOf = list => ({ ...Object.fromEntries(FIELDS.map(f => [f, q3(list.reduce((a, x) => a + x[f], 0))])), byUnit: byUnit(list) });
+    const godowns = places.map(l => {
+        const mine = rows.filter(x => x.locationId === l.id);
+        const T = totalsOf(mine);
+        return { locationId: l.id, name: l.name, city: l.city, active: l.active, products: mine.filter(x => x.current).length, quantity: T.current, ...T };
+    });
+    const byProduct = new Map();
+    for (const x of rows) {
+        const p = byProduct.get(x.productId) || { productId: x.productId, name: x.name, sku: x.sku, unit: x.unit, byPlace: {}, opening: 0, in: 0, out: 0, closing: 0, current: 0 };
+        p.byPlace[x.locationId] = x.current;
+        for (const f of FIELDS) p[f] = q3(p[f] + x[f]);
+        byProduct.set(x.productId, p);
+    }
+    const productRows = [...byProduct.values()].sort((a, b) => a.name.localeCompare(b.name));
+    // movements within the range, and each day's in / out
+    const KIND = { STOCK_IN: 'IN', STOCK_OUT: 'OUT' };
+    const list = moves.filter(m => prod[m.productId]).map(m => {
+        const p = prod[m.productId];
+        const slip = Object.values(TYPES).includes(m.type);
+        return {
+            id: m.id, date: m.date, day: dates.ymd(m.date, r.tz), slipId: slip ? m.refId : null, number: m.refNo || '',
+            kind: KIND[m.type] || (m.type === 'TRANSFER' ? (m.qty > 0 ? 'TRANSFER_IN' : 'TRANSFER_OUT') : m.type),
+            locationId: m.locationId, place: locName[m.locationId] || '', productId: m.productId, name: p.name, unit: unitOf(p), qty: q3(m.qty), note: m.note || '',
+        };
+    });
+    const dayMap = new Map(), dailyMap = new Map();
+    for (const m of list) {
+        const d = dayMap.get(m.day) || { day: m.day, in: 0, out: 0, moves: 0 };
+        const k = `${m.day}|${m.locationId}|${m.productId}`;
+        const x = dailyMap.get(k) || { day: m.day, locationId: m.locationId, place: m.place, productId: m.productId, name: m.name, unit: m.unit, in: 0, out: 0 };
+        if (m.qty > 0) { d.in = q3(d.in + m.qty); x.in = q3(x.in + m.qty); } else { d.out = q3(d.out - m.qty); x.out = q3(x.out - m.qty); }
+        d.moves++;
+        dayMap.set(m.day, d); dailyMap.set(k, x);
+    }
+    const days = [...dayMap.values()].map(d => ({ ...d, net: q3(d.in - d.out) }));
+    const daily = [...dailyMap.values()].sort((a, b) => a.day.localeCompare(b.day) || a.place.localeCompare(b.place) || a.name.localeCompare(b.name));
+    const T = totalsOf(rows);
+    res.json({
+        range: { preset: r.preset, fromDay: r.fromDay, toDay: r.toDay, days: r.days.length }, tz: r.tz, at,
+        locations: places.map(l => ({ id: l.id, name: l.name, city: l.city, active: l.active })),
+        rows, products: productRows, godowns, days, daily,
+        moves: list.slice(-REPORT_MOVES), more: list.length > REPORT_MOVES,
+        totals: { godowns: places.length, products: productRows.filter(p => p.current).length, quantity: T.current, ...T },
+    });
 });
 // delete a stock slip made by mistake: the slip and its stock movements are marked deleted together, so the stock at
 // every place goes back to what it was before it (corrections are new slips; nothing is edited in place)

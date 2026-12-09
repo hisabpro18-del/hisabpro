@@ -69,6 +69,7 @@ HP.page('/settings', {
                   <select class="input" name="qrType">${[['STANDARD', 'Standard Link'], ['PAYMENT', 'Payment UPI'], ['TAX', 'Tax Authority Compliant']].map(([v, l]) => html`<option value="${v}" ${v === rc.qrType ? raw('selected') : ''}>${l}</option>`)}</select></div>
                 ${ui.field({ name: 'boldText', label: 'Thermal print text', type: 'select', half: true, value: rc.boldText === true || String(rc.boldText) === '1' || String(rc.boldText) === 'true' ? '1' : '0', options: [['0', 'Thin, product names bold'], ['1', 'Every line bold (darker)']], help: 'How the text of 58 / 80 mm slips prints' })}
                 ${ui.field({ name: 'textSize', label: 'Thermal text size', type: 'select', half: true, value: String(rc.textSize || 12), options: [['12', 'Normal'], ['13', 'Large'], ['14', 'Extra large']] })}
+                ${ui.field({ name: 'itemLayout', label: 'Thermal bill layout', type: 'select', half: true, value: rc.itemLayout || 'CLASSIC', options: [['CLASSIC', 'Classic: name, then qty | rate under it'], ['COLUMNS', 'Columns: Item · Qty · Rate · Amount in one row']], help: 'Columns prints each whole name on one line (smaller letters for long names)' })}
                 ${ui.field({ name: 'logoSize', label: 'Logo size on thermal receipts', type: 'select', half: true, value: rc.logoSize || 'M', options: [['S', 'Small'], ['M', 'Medium'], ['L', 'Large (full width)']], help: 'Empty space around the logo picture is cut off automatically' })}
                 ${ui.field({ name: 'bankDetails', label: 'Bank details (printed when "Show Bank Details" is on)', type: 'textarea', rows: 2, value: rc.bankDetails, placeholder: 'Bank, account title, IBAN' })}</div>`)}
               ${subCard('Print Automation', 'Rules for silent printing after save or checkout', html`<div class="grid grid-cols-12 gap-3">
@@ -160,7 +161,7 @@ HP.page('/settings', {
                 if (tab === 'company') {
                     s.company = await api.put('/api/settings/company', { name: v.name, phone: v.phone, whatsapp: v.whatsapp, email: v.email, taxId: v.taxId, address: v.address, logo });
                 } else if (tab === 'receipt') {
-                    const r = { paper: v.paper, width: v.width, template: v.template, brandColor: v.brandColor, font: v.font, qrType: v.qrType, copies: Number(v.copies) || 1, bankDetails: v.bankDetails, boldText: v.boldText === '1', textSize: Number(v.textSize) || 12, logoSize: v.logoSize || 'M' };
+                    const r = { paper: v.paper, width: v.width, template: v.template, brandColor: v.brandColor, font: v.font, qrType: v.qrType, copies: Number(v.copies) || 1, bankDetails: v.bankDetails, boldText: v.boldText === '1', textSize: Number(v.textSize) || 12, logoSize: v.logoSize || 'M', itemLayout: v.itemLayout || 'CLASSIC' };
                     for (const [k] of LAYOUT) r[k] = v[k];
                     r.autoPrint = v.autoPrint;
                     s.receipt = await api.put('/api/settings/receipt', r);

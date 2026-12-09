@@ -60,6 +60,7 @@ const READ = {
         if (has(b, 'boldText')) o.boldText = bool(b.boldText);
         if (has(b, 'logoSize')) o.logoSize = oneOf(String(b.logoSize).toUpperCase(), ['S', 'M', 'L'], 'Logo size');
         if (has(b, 'textSize')) o.textSize = Number(oneOf(String(b.textSize), ['12', '13', '14'], 'Thermal text size'));
+        if (has(b, 'itemLayout')) o.itemLayout = oneOf(String(b.itemLayout).toUpperCase(), ['CLASSIC', 'COLUMNS'], 'Thermal bill layout');
         return o;
     },
     numbering(b) {

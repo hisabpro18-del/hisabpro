@@ -13,6 +13,14 @@ const rupees = paisa => (paisa === null || paisa === undefined ? '' : (paisa / 1
 const hasStock = p => p.type !== 'SERVICE' && p.type !== 'SERIAL';
 const matches = (p, q) => !q || [p.name, p.sku, p.barcode].some(v => String(v || '').toLowerCase().includes(q));
 const byName = (a, b) => a.name.localeCompare(b.name);
+// the first alternate unit is edited in the table (1 base unit = factor of it); further ones stay as they are (product form)
+const loadData = async () => {
+    const d = await api.get('/api/inventory/stock-price');
+    for (const p of d.products) { const a = (p.altUnits || [])[0]; p.altUnitId = a ? a.unitId : ''; p.altFactor = a ? Number(a.factor) : null; }
+    d.units = d.units || [];
+    return d;
+};
+const TEXTS = { name: 'name', baseUnitId: 'base unit', altUnitId: 'alternate unit', altFactor: 'conversion' };
 
 // save in parts of 400 products (one server transaction each), all under one batch id. The dialog keeps its batch id,
 // so when a later part fails and Apply is pressed again, the server skips the products that part 1 already changed
@@ -51,7 +59,7 @@ HP.page('/stock-price', {
         let vendorIds = null; // products bought from the chosen supplier
         let tab = query.tab === 'history' ? 'history' : 'products';
         const picked = new Set(); // ticked product ids
-        const edits = {}; // id → { retailPrice, wholesalePrice, cost, stock } typed in the table, not saved yet
+        const edits = {}; // id → { retailPrice, wholesalePrice, cost, stock, name, baseUnitId, altUnitId, altFactor } typed in the table, not saved yet
         let hist = { rows: [], q: '', field: '', from: '', to: '', productId: query.product || '' };
 
         const list = () => {
@@ -61,7 +69,7 @@ HP.page('/stock-price', {
         const editCount = () => Object.keys(edits).length;
 
         function frame() {
-            ui.mount(el, html`${ui.pageHeader({ title: t('Stock & Price Management'), subtitle: 'Search any product, tick one, several or all, and change Retail, Wholesale and Cost prices and Stock in one place.' })}
+            ui.mount(el, html`${ui.pageHeader({ title: t('Stock & Price Management'), subtitle: 'Search any product, tick one, several or all, and change names, units, Retail, Wholesale and Cost prices and Stock in one place.' })}
               <div class="mb-4">${ui.tabs('sp', [['products', t('Products')], ['history', t('Stock & Price History')]], tab)}</div>
               <div data-body></div>`);
             draw();
@@ -76,13 +84,28 @@ HP.page('/stock-price', {
             const cell = (p, k) => {
                 const e = edits[p.id] || {};
                 const v = e[k] !== undefined ? e[k] : p[k];
-                return html`<input class="input h-8 w-28 text-right tabular-nums ${e[k] !== undefined ? '!border-amber-500 ring-2 ring-amber-300/50' : ''}" type="number" min="0" step="0.01" value="${rupees(v)}" placeholder="${k === 'wholesalePrice' ? '—' : '0'}" data-cell="${k}" data-id="${p.id}" aria-label="${FIELDS[k]} of ${p.name}" ${can ? '' : raw('disabled')}>`;
+                return html`<input class="input h-8 w-24 text-right tabular-nums ${e[k] !== undefined ? '!border-amber-500 ring-2 ring-amber-300/50' : ''}" type="number" min="0" step="0.01" value="${rupees(v)}" placeholder="${k === 'wholesalePrice' ? '—' : '0'}" data-cell="${k}" data-id="${p.id}" aria-label="${FIELDS[k]} of ${p.name}" ${can ? '' : raw('disabled')}>`;
             };
             const stockCell = p => {
                 if (p.stock === null) return html`<span class="text-muted">${t('Service')}</span>`;
                 const e = edits[p.id] || {};
                 const v = e.stock !== undefined ? e.stock : p.stock;
-                return html`<div class="flex items-center justify-end gap-1"><input class="input h-8 w-24 text-right tabular-nums ${e.stock !== undefined ? '!border-amber-500 ring-2 ring-amber-300/50' : ''} ${p.stock < 0 ? 'text-bad' : ''}" type="number" step="any" value="${v}" data-cell="stock" data-id="${p.id}" aria-label="Stock of ${p.name}" title="${p.type === 'SERIAL' ? t('Counted by serial / IMEI: change it on the product') : t('Type the exact stock count')}" ${can && hasStock(p) ? '' : raw('disabled')}><span class="w-9 text-start text-xs text-muted">${p.baseUnit}</span></div>${p.elsewhere ? html`<div class="mt-0.5 text-[11px] text-muted" title="${t('The stock here is the total of every place; an exact count changes the shop counter part.')}">${t('incl.')} ${fmt.qty(p.elsewhere)} ${t('in godowns')}</div>` : ''}`;
+                return html`<div class="flex items-center justify-end gap-1"><input class="input h-8 w-20 text-right tabular-nums ${e.stock !== undefined ? '!border-amber-500 ring-2 ring-amber-300/50' : ''} ${p.stock < 0 ? 'text-bad' : ''}" type="number" step="any" value="${v}" data-cell="stock" data-id="${p.id}" aria-label="Stock of ${p.name}" title="${p.type === 'SERIAL' ? t('Counted by serial / IMEI: change it on the product') : t('Type the exact stock count')}" ${can && hasStock(p) ? '' : raw('disabled')}><span class="w-9 text-start text-xs text-muted">${p.baseUnit}</span></div>${p.elsewhere ? html`<div class="mt-0.5 text-[11px] text-muted" title="${t('The stock here is the total of every place; an exact count changes the shop counter part.')}">${t('incl.')} ${fmt.qty(p.elsewhere)} ${t('in godowns')}</div>` : ''}`;
+            };
+            const amber = on => (on ? '!border-amber-500 ring-2 ring-amber-300/50' : '');
+            const val = (p, k) => { const e = edits[p.id] || {}; return e[k] !== undefined ? e[k] : p[k]; };
+            // the name, typed over in place (Save All Changes); the new name shows in the POS, inventory and reports
+            const nameCell = p => (can ? html`<input class="input h-8 w-full min-w-[12rem] font-medium ${p.active ? '' : 'text-muted line-through'} ${amber((edits[p.id] || {}).name !== undefined)}" value="${val(p, 'name')}" maxlength="160" data-cell="name" data-id="${p.id}" aria-label="Name of ${p.name}" title="${t('Type a new name, then Save All Changes')}">`
+                : html`<div class="font-medium ${p.active ? '' : 'text-muted line-through'}">${p.name}</div>`);
+            const unitOpts = (cur, none) => html`<option value="">${none}</option>${data.units.map(u => html`<option value="${u.id}" ${u.id === cur ? raw('selected') : ''}>${u.shortCode || u.name}</option>`)}`;
+            // base unit, and "1 base = [n] [alternate unit]" (as on the product form: 1 Ctn = 12 Dzn)
+            const unitsCell = p => {
+                const e = edits[p.id] || {}, base = val(p, 'baseUnitId') || '', alt = val(p, 'altUnitId') || '', fac = val(p, 'altFactor');
+                const baseName = (data.units.find(u => u.id === base) || {}).shortCode || t('base');
+                const more = (p.altUnits || []).length - 1;
+                const dis = can ? '' : raw('disabled');
+                return html`<div class="flex items-center gap-1"><select class="input h-8 w-20 px-2 text-xs ${amber(e.baseUnitId !== undefined)}" data-cell="baseUnitId" data-id="${p.id}" aria-label="Base unit of ${p.name}" title="${t('Base unit: stock is counted in it')}" ${dis}>${unitOpts(base, '—')}</select></div>
+                  <div class="mt-1 flex items-center gap-1 text-xs text-muted" title="${t('Alternate unit: 1 base unit = this many of it (e.g. 1 Ctn = 12 Dzn)')}"><span class="whitespace-nowrap">1 ${baseName} =</span><input class="input h-7 w-16 px-1.5 text-right text-xs tabular-nums ${amber(e.altFactor !== undefined)} ${alt && !(fac > 0) ? '!border-rose-500' : ''}" type="number" min="0" step="any" value="${fac === null || fac === undefined ? '' : fac}" placeholder="${alt ? '?' : ''}" data-cell="altFactor" data-id="${p.id}" aria-label="Conversion for ${p.name}" ${dis}><select class="input h-7 w-20 px-1.5 text-xs ${amber(e.altUnitId !== undefined)}" data-cell="altUnitId" data-id="${p.id}" aria-label="Alternate unit of ${p.name}" ${dis}>${unitOpts(alt, t('none'))}</select>${more > 0 ? html`<span title="${t('More alternate units: change them on the product')}">+${more}</span>` : ''}</div>`;
             };
             const box = el.querySelector('[data-body]');
             ui.mount(box, html`<div class="card card-pad mb-3 flex flex-wrap items-end gap-3">${filterBar(data, f, { supplier: true })}
@@ -98,11 +121,11 @@ HP.page('/stock-price', {
               </div>
               ${rows.length ? html`<div class="card overflow-x-auto thin-scroll"><table class="tbl"><thead><tr>
                   <th class="w-10"><input type="checkbox" class="check" data-all aria-label="Select all in this list" ${rows.length && rows.every(p => picked.has(p.id)) ? raw('checked') : ''}></th>
-                  <th>${t('Product')}</th><th>${t('Category')}</th><th class="!text-right">${t('Stock')}</th><th class="!text-right">${t('Retail')}</th><th class="!text-right">${t('Wholesale')}</th><th class="!text-right">${t('Cost')}</th><th></th></tr></thead>
+                  <th>${t('Product')}</th><th>${t('Units')}</th><th class="!text-right">${t('Stock')}</th><th class="!text-right">${t('Retail')}</th><th class="!text-right">${t('Wholesale')}</th><th class="!text-right">${t('Cost')}</th><th></th></tr></thead>
                 <tbody>${rows.map(p => html`<tr class="${picked.has(p.id) ? 'bg-accent-soft' : ''}">
                   <td><input type="checkbox" class="check" data-pick="${p.id}" aria-label="Select ${p.name}" ${picked.has(p.id) ? raw('checked') : ''}></td>
-                  <td><div class="font-medium ${p.active ? '' : 'text-muted line-through'}">${p.name}</div><div class="font-mono text-xs text-muted">${[p.sku, p.barcode].filter(Boolean).join(' · ') || '—'}</div></td>
-                  <td class="text-sm text-muted">${p.category || '—'}${p.brand ? html`<div class="text-xs">${p.brand}</div>` : ''}</td>
+                  <td>${nameCell(p)}<div class="mt-0.5 text-xs text-muted"><span class="font-mono">${[p.sku, p.barcode].filter(Boolean).join(' · ') || '—'}</span>${p.category || p.brand ? html` · ${[p.category, p.brand].filter(Boolean).join(' · ')}` : ''}</div></td>
+                  <td>${unitsCell(p)}</td>
                   <td class="num">${stockCell(p)}</td><td class="num">${cell(p, 'retailPrice')}</td><td class="num">${cell(p, 'wholesalePrice')}</td><td class="num">${cell(p, 'cost')}</td>
                   <td class="whitespace-nowrap">${can && hasStock(p) ? html`<button class="btn-icon !h-8 !w-8 border-0" data-onestock="${p.id}" title="${t('Change stock (+ / − / exact) with a reason')}" aria-label="Change stock of ${p.name}">${icon('package')}</button>` : ''}<button class="btn-icon !h-8 !w-8 border-0" data-hist="${p.id}" title="${t('History')}" aria-label="History of ${p.name}">${icon('clock')}</button></td></tr>`)}</tbody></table></div>`
                 : ui.empty({ iconName: 'package', title: data.products.length ? 'No products match' : 'No products yet', text: data.products.length ? 'Try another search or filter.' : 'Add products under Inventory → Products.' })}`);
@@ -224,14 +247,33 @@ HP.page('/stock-price', {
         }
 
         // Save All Changes typed in the table (prices and exact stock counts)
+        // the alternate units a product gets from what was typed: the first one changed or removed, any others kept
+        const altUnitsOf = (p, e) => {
+            const unitId = e.altUnitId !== undefined ? e.altUnitId : p.altUnitId, factor = e.altFactor !== undefined ? e.altFactor : p.altFactor;
+            const first = (p.altUnits || [])[0];
+            const rest = (p.altUnits || []).slice(1);
+            return unitId ? [{ unitId, factor, price: first && first.unitId === unitId ? first.price : null }, ...rest] : rest;
+        };
+        const unitName = id => (data.units.find(u => u.id === id) || {}).shortCode || '—';
+        const unitsText = (base, alt) => [unitName(base), ...alt.map(a => `1 ${unitName(base)} = ${fmt.qty(a.factor)} ${unitName(a.unitId)}`)].join(', ');
         function saveAll() {
             const ids = Object.keys(edits);
             if (!ids.length) return;
+            // a unit needs its number, and cannot be the base unit as well
+            for (const id of ids) {
+                const p = data.products.find(x => x.id === id), e = edits[id];
+                if (e.altUnitId === undefined && e.altFactor === undefined && e.baseUnitId === undefined) continue;
+                const base = e.baseUnitId !== undefined ? e.baseUnitId : p.baseUnitId;
+                const alt = altUnitsOf(p, e);
+                if (alt.some(a => !(Number(a.factor) > 0))) return ui.toast(`"${p.name}": ${t('type how many of the alternate unit make 1 base unit')}`, 'error');
+                if (alt.some(a => a.unitId === base)) return ui.toast(`"${p.name}": ${t('an alternate unit cannot be the base unit')}`, 'error');
+            }
             const stockN = ids.filter(id => edits[id].stock !== undefined).length;
             const d = ui.modal({
-                title: `${t('Save All Changes')}: ${ids.length} ${t('products')}`, subtitle: t('Prices and stock typed in the table'), width: 520,
+                title: `${t('Save All Changes')}: ${ids.length} ${t('products')}`, subtitle: t('Names, units, prices and stock typed in the table'), width: 560,
                 body: html`<form class="grid grid-cols-12 gap-4" data-form novalidate>
-                    <div class="col-span-12 max-h-52 overflow-y-auto thin-scroll rounded-xl bg-surface-2 p-3 text-xs">${ids.map(id => { const p = data.products.find(x => x.id === id); const e = edits[id]; return html`<div class="py-0.5"><b>${p.name}</b>: ${Object.entries(e).map(([k, v]) => (k === 'stock' ? `${t('stock')} ${fmt.qty(p.stock)} → ${fmt.qty(v)}` : `${t(FIELDS[k]).toLowerCase()} ${p[k] === null ? '—' : fmt.money(p[k])} → ${v === null ? '—' : fmt.money(v)}`)).join(' · ')}</div>`; })}</div>
+                    <div class="col-span-12 max-h-52 overflow-y-auto thin-scroll rounded-xl bg-surface-2 p-3 text-xs">${ids.map(id => { const p = data.products.find(x => x.id === id); const e = edits[id]; const units = e.baseUnitId !== undefined || e.altUnitId !== undefined || e.altFactor !== undefined; return html`<div class="py-0.5"><b>${p.name}</b>: ${[...Object.entries(e).filter(([k]) => !TEXTS[k] || k === 'name').map(([k, v]) => (k === 'name' ? `${t('name')} → "${v}"` : k === 'stock' ? `${t('stock')} ${fmt.qty(p.stock)} → ${fmt.qty(v)}` : `${t(FIELDS[k]).toLowerCase()} ${p[k] === null ? '—' : fmt.money(p[k])} → ${v === null ? '—' : fmt.money(v)}`)),
+                        ...(units ? [`${t('units')} ${unitsText(p.baseUnitId, p.altUnits || [])} → ${unitsText(e.baseUnitId !== undefined ? e.baseUnitId : p.baseUnitId, altUnitsOf(p, e))}`] : [])].join(' · ')}</div>`; })}</div>
                     ${stockN ? ui.field({ label: `Reason for the ${stockN} stock change(s)`, name: 'reason', type: 'select', half: true, options: REASONS, value: 'ADJUSTMENT' }) : ''}
                     ${ui.field({ label: 'Note (kept in the history)', name: 'note', half: !!stockN, placeholder: 'optional' })}</form>`,
                 footer: html`<button class="btn btn-outline" data-close>${t('Cancel')}</button><button class="btn btn-primary" data-apply>${icon('check')}${t('Save All Changes')}</button>`,
@@ -241,7 +283,15 @@ HP.page('/stock-price', {
                 const form = d.el.querySelector('[data-form]');
                 e.target.disabled = true;
                 try {
-                    const changes = ids.map(id => { const x = edits[id]; const c = { productId: id }; for (const k of Object.keys(FIELDS)) if (x[k] !== undefined) c[k] = x[k]; if (x.stock !== undefined) c.stock = { op: 'SET', qty: x.stock }; return c; });
+                    const changes = ids.map(id => {
+                        const x = edits[id], p = data.products.find(y => y.id === id); const c = { productId: id };
+                        for (const k of Object.keys(FIELDS)) if (x[k] !== undefined) c[k] = x[k];
+                        if (x.stock !== undefined) c.stock = { op: 'SET', qty: x.stock };
+                        if (x.name !== undefined) c.name = x.name;
+                        if (x.baseUnitId !== undefined) c.baseUnitId = x.baseUnitId || null;
+                        if (x.baseUnitId !== undefined || x.altUnitId !== undefined || x.altFactor !== undefined) c.altUnits = altUnitsOf(p, x); // (a unit's own price stays as it is, in paisa)
+                        return c;
+                    });
                     const n = await saveChanges(changes, { reason: form.querySelector('[name=reason]') ? form.querySelector('[name=reason]').value : 'ADJUSTMENT', note: form.querySelector('[name=note]').value, batchId });
                     for (const id of ids) delete edits[id];
                     d.close(); ui.toast(`${n} ${t('products updated')}`); await reload();
@@ -290,7 +340,7 @@ HP.page('/stock-price', {
 
         // ── loading and events ──
         async function reload() {
-            data = await api.get('/api/inventory/stock-price');
+            data = await loadData();
             for (const id of [...picked]) if (!data.products.some(p => p.id === id)) picked.delete(id);
             if (f.vendor) vendorIds = new Set(await api.get('/api/inventory/stock-price/supplier/' + f.vendor));
             draw();
@@ -323,17 +373,28 @@ HP.page('/stock-price', {
             if (!p) return;
             const raw2 = String(i.value).trim();
             let v;
-            if (k === 'stock') v = raw2 === '' ? p.stock : Calc.q3(Number(raw2));
+            if (k === 'name') v = raw2.replace(/\s+/g, ' ') || p.name; // an emptied box keeps the old name
+            else if (k === 'baseUnitId' || k === 'altUnitId') v = i.value || (k === 'baseUnitId' ? p.baseUnitId || '' : '');
+            else if (k === 'altFactor') { v = raw2 === '' ? null : Number(raw2); if (v !== null && !(v > 0)) return; }
+            else if (k === 'stock') v = raw2 === '' ? p.stock : Calc.q3(Number(raw2));
             else if (k === 'wholesalePrice') v = raw2 === '' || Number(raw2) === 0 ? null : fmt.toPaisa(raw2);
             else v = raw2 === '' ? 0 : fmt.toPaisa(raw2);
-            if (k !== 'stock' && v !== null && !(v >= 0)) return;
+            if (FIELDS[k] && v !== null && !(v >= 0)) return;
             if (k === 'stock' && !Number.isFinite(v)) return;
             const e2 = edits[p.id] || {};
-            if (v === p[k]) delete e2[k]; else e2[k] = v;
+            if (v === p[k] || (k === 'baseUnitId' && v === (p.baseUnitId || ''))) delete e2[k]; else e2[k] = v;
             if (Object.keys(e2).length) edits[p.id] = e2; else delete edits[p.id];
             i.classList.toggle('!border-amber-500', e2[k] !== undefined); i.classList.toggle('ring-2', e2[k] !== undefined); i.classList.toggle('ring-amber-300/50', e2[k] !== undefined);
             const btn = el.querySelector('[data-saveall]');
             if (btn) { btn.disabled = !editCount(); btn.querySelector('[data-savelabel]').textContent = `${t('Save All Changes')}${editCount() ? ` (${editCount()})` : ''}`; }
+            if (k === 'baseUnitId' || k === 'altUnitId') { // "1 PCS =" follows the base unit; a unit with no number turns red
+                const fac = el.querySelector(`[data-cell="altFactor"][data-id="${p.id}"]`), cur = edits[p.id] || {};
+                const alt = cur.altUnitId !== undefined ? cur.altUnitId : p.altUnitId, f2 = cur.altFactor !== undefined ? cur.altFactor : p.altFactor;
+                if (fac) { fac.classList.toggle('!border-rose-500', !!alt && !(f2 > 0)); fac.placeholder = alt ? '?' : ''; }
+                const base = cur.baseUnitId !== undefined ? cur.baseUnitId : p.baseUnitId;
+                const lab = fac && fac.previousElementSibling; if (lab) lab.textContent = `1 ${(data.units.find(u => u.id === base) || {}).shortCode || t('base')} =`;
+            }
+            if (k === 'altFactor') { const a = (edits[p.id] || {}).altUnitId; i.classList.toggle('!border-rose-500', !!(a !== undefined ? a : p.altUnitId) && !(v > 0)); }
         });
         // Enter in a price / stock box goes to the same box of the next product
         ui.on(el, 'keydown', '[data-cell]', (e, i) => {
@@ -341,7 +402,7 @@ HP.page('/stock-price', {
             e.preventDefault();
             const all = [...el.querySelectorAll(`[data-cell="${i.dataset.cell}"]`)].filter(x => x.offsetParent);
             const n = all[all.indexOf(i) + (e.shiftKey ? -1 : 1)];
-            if (n) { n.focus(); n.select(); }
+            if (n) { n.focus(); if (n.select) n.select(); }
         });
         ui.on(el, 'click', '[data-bulk]', (e, b) => { const k = b.dataset.bulk; if (k === 'stock') stockDialog(); else priceDialog(k); });
         ui.on(el, 'click', '[data-onestock]', (e, b) => stockDialog(b.dataset.onestock));
@@ -356,7 +417,7 @@ HP.page('/stock-price', {
         ui.on(el, 'click', '[data-hcsv]', () => ui.csv(`stock-price-history-${fmt.ymd(new Date())}.csv`, ['Date', 'Product', 'What', 'Before', 'After', 'Reason', 'Note', 'User'],
             hist.rows.map(r => [fmt.dateTime(r.date), r.productName, LOGFIELD[r.field] || r.field, r.field === 'STOCK' ? r.oldQty : r.oldPrice === null ? '' : r.oldPrice / 100, r.field === 'STOCK' ? r.newQty : r.newPrice === null ? '' : r.newPrice / 100, r.reasonLabel, r.note, r.userName])));
 
-        data = await api.get('/api/inventory/stock-price');
+        data = await loadData();
         frame();
         if (tab === 'products') setTimeout(() => el.querySelector('[data-f=q]')?.focus(), 30);
         // leaving with unsaved typing: say so (the edits are only on this screen)

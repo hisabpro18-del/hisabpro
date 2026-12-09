@@ -9,6 +9,7 @@
         { label: 'POS Terminal', href: '/pos', iconName: 'cart', perm: 'sales.create' },
         { label: 'Stock & Price Management', href: '/stock-price', iconName: 'tag', perm: ['inventory.edit', 'inventory.add', 'purchases.manage', 'reports.view'] },
         { label: 'Product Cost Price List', href: '/cost-prices', iconName: 'coins', perm: ['inventory.edit', 'inventory.add', 'purchases.manage', 'reports.view'] },
+        { label: 'Godown Management', href: '/godowns', iconName: 'building', perm: ['inventory.add', 'inventory.edit', 'reports.view'], prefix: true },
         { divider: true },
         { group: 'Sales', iconName: 'trending', items: [['Sales', '/sales', 'sales.view'], ['Sales Return', '/sales-return', 'sales.delete']] },
         { group: 'Purchasing', iconName: 'bag', items: [['Purchases', '/purchases', 'purchases.manage'], ['Purchase Return', '/purchase-return', 'purchases.manage']] },
@@ -49,7 +50,7 @@
             const open = openGroups();
             body = NAV.map(n => {
                 if (n.divider) return html`<div class="my-2 border-t border-line"></div>`;
-                if (n.href) return can(n.perm) ? html`<a href="${n.href}" data-link class="${cls('nav-item', { on: path === n.href })}">${icon(n.iconName)}<span>${t(n.label)}</span></a>` : '';
+                if (n.href) return can(n.perm) ? html`<a href="${n.href}" data-link class="${cls('nav-item', { on: path === n.href || (n.prefix && path.startsWith(n.href + '/')) })}">${icon(n.iconName)}<span>${t(n.label)}</span></a>` : '';
                 const items = n.items.filter(i => can(i[2]));
                 if (!items.length) return '';
                 const active = items.some(i => path === i[1] || path.startsWith(i[1] + '/'));
@@ -193,6 +194,8 @@
         });
     }
     function reset() { framed = null; }
+    // the POS can hide the left menu on wide screens (its products then use the width); every other page shows it
+    function setNavHidden(v) { const sb = document.getElementById('sidebar'); if (sb) sb.classList.toggle('lg:hidden', !!v); }
 
-    HP.shell = { render, reset, setNet, applyTheme, NAV, PALETTES, can };
+    HP.shell = { render, reset, setNet, applyTheme, setNavHidden, NAV, PALETTES, can };
 })();

@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setup } = require('./helpers');
 
-test('purchases: alt units, weighted cost, payments, returns, serials, permissions', async t => {
+test('purchases: alt units, latest cost, payments, returns, serials, permissions', async t => {
     const h = await setup();
     const units = (await h.get('/api/inventory/master/units')).data;
     const ctn = units.find(u => u.shortCode === 'Ctn'), dzn = units.find(u => u.shortCode === 'Dzn'), pcs = units.find(u => u.shortCode === 'Pcs');
@@ -13,7 +13,7 @@ test('purchases: alt units, weighted cost, payments, returns, serials, permissio
     const product = async id => (await h.get('/api/inventory/products/' + id)).data;
 
     let pur;
-    await t.test('purchase in an alternate unit (dozen) moves base-unit stock and updates the weighted average cost', async () => {
+    await t.test('purchase in an alternate unit (dozen) moves base-unit stock; its rate per carton becomes the cost', async () => {
         const r = await h.post('/api/purchases', {
             vendorId: vendor.id, date: '2026-11-20',
             items: [{ productId: prod.id, unitId: dzn.id, qty: 60, cost: 16000 }], // Rs 160 per dozen = Rs 4,800 per carton
@@ -32,8 +32,9 @@ test('purchases: alt units, weighted cost, payments, returns, serials, permissio
         assert.equal(pur.status, 'PARTIAL');
         const p = await product(prod.id);
         assert.equal(p.stock, 12); // 10 + 60/30
-        // a carton cost Rs 4,800 less the 10% bill discount = Rs 4,320 (tax is input tax, not cost): (10×4500 + 2×4320) / 12
-        assert.equal(p.cost, 447000);
+        // a carton cost Rs 4,800 less the 10% bill discount = Rs 4,320 (tax is input tax, not cost): the latest rate is the cost
+        assert.equal(p.cost, 432000);
+        assert.equal(p.retailPrice, 480000, 'the sale price does not change');
         const moves = (await h.get(`/api/inventory/products/${prod.id}/movements`)).data;
         const m = moves.find(x => x.type === 'PURCHASE');
         assert.equal(m.qty, 2);
@@ -116,7 +117,7 @@ test('purchases: alt units, weighted cost, payments, returns, serials, permissio
         const full = await h.post('/api/purchases', { vendorId: vendor.id, items: [{ productId: tea.id, qty: 1, cost: 90000 }], paid: 90000, paymentMethod: 'BANK', accountId: bank.id });
         assert.equal(full.data.status, 'PAID');
         assert.equal((await accounts())['HBL Main'], 2000000 - 90000);
-        assert.equal((await product(tea.id)).cost, Math.round((3 * teaCost + 90000) / 4));
+        assert.equal((await product(tea.id)).cost, 90000, 'the latest purchase rate, not an average');
         const over = await h.post('/api/purchases', { vendorId: vendor.id, items: [{ productId: tea.id, qty: 1, cost: 1000 }], paid: 2000 });
         assert.equal(over.status, 400, 'cannot pay more than the total');
     });
@@ -271,4 +272,140 @@ test('purchases: two payments at the same moment cannot overpay a purchase', asy
     assert.equal(p.paid, 70000);
     assert.equal(p.due, 30000);
     assert.equal((await h.get('/api/parties/' + vendor.id)).data.balance, 30000);
+});
+
+test('purchases: the latest rate is the cost; edit and delete undo stock, khata, cash and cost', async t => {
+    const h = await setup();
+    const units = (await h.get('/api/inventory/master/units')).data;
+    const pcs = units.find(u => u.shortCode === 'Pcs'), ctn = units.find(u => u.shortCode === 'Ctn'), dzn = units.find(u => u.shortCode === 'Dzn');
+    const vA = (await h.post('/api/parties', { type: 'VENDOR', name: 'Vendor A' })).data;
+    const vB = (await h.post('/api/parties', { type: 'VENDOR', name: 'Vendor B' })).data;
+    const soap = (await h.post('/api/inventory/products', { name: 'Soap', retailPrice: 8000, wholesalePrice: 7500, cost: 5000, baseUnitId: pcs.id, openingStock: 10 })).data;
+    const product = async id => (await h.get('/api/inventory/products/' + id)).data;
+    const balance = async v => (await h.get('/api/parties/' + v.id)).data.balance;
+    const cash = async () => ((await h.get('/api/finance/accounts')).data.find(a => a.name === 'Cash in Hand') || { balance: 0 }).balance;
+    const costLog = async id => (await h.get(`/api/inventory/stock-price/history?productId=${id}&field=COST`)).data;
+    const ok = (r, what) => { assert.equal(r.status, 200, `${what}: ${JSON.stringify(r.data)}`); return r.data; };
+
+    let p1, p2;
+    await t.test('saving a purchase sets the cost to its rate (after the bill discount); sale prices stay; the history shows it', async () => {
+        p1 = ok(await h.post('/api/purchases', { vendorId: vA.id, date: '2026-11-01', items: [{ productId: soap.id, qty: 10, cost: 6000 }] }), 'p1');
+        let s = await product(soap.id);
+        assert.deepEqual([s.cost, s.retailPrice, s.wholesalePrice, s.stock], [6000, 8000, 7500, 20]);
+        const log = await costLog(soap.id);
+        assert.equal(log.length, 1);
+        assert.deepEqual([log[0].oldPrice, log[0].newPrice, log[0].reason, log[0].note, log[0].batchId], [5000, 6000, 'PURCHASE', `Purchase ${p1.number}`, p1.id]);
+        // 5 × Rs 70 less 10% → Rs 63 a piece
+        p2 = ok(await h.post('/api/purchases', { vendorId: vA.id, items: [{ productId: soap.id, qty: 5, cost: 7000 }], discountType: 'PERCENT', discountValue: 10, paid: 20000 }), 'p2');
+        assert.equal(p2.total, 31500);
+        s = await product(soap.id);
+        assert.deepEqual([s.cost, s.retailPrice, s.stock], [6300, 8000, 25]);
+        const same = ok(await h.post('/api/purchases', { vendorId: vA.id, items: [{ productId: soap.id, qty: 1, cost: 6300 }], paid: 6300 }), 'same rate');
+        assert.equal((await costLog(soap.id)).length, 2, 'the same rate again: no history line');
+        ok(await h.del('/api/purchases/' + same.id), 'remove it');
+        assert.equal((await product(soap.id)).cost, 6300);
+    });
+
+    await t.test('an alternate unit: the rate per dozen becomes the cost per carton', async () => {
+        const oil = (await h.post('/api/inventory/products', { name: 'Oil', retailPrice: 900000, cost: 700000, baseUnitId: ctn.id, altUnits: [{ unitId: dzn.id, factor: 2 }] })).data;
+        const vC = (await h.post('/api/parties', { type: 'VENDOR', name: 'Vendor C' })).data;
+        ok(await h.post('/api/purchases', { vendorId: vC.id, items: [{ productId: oil.id, unitId: dzn.id, qty: 4, cost: 380000 }] }), 'oil'); // 1 carton = 2 dozen
+        const o = await product(oil.id);
+        assert.deepEqual([o.stock, o.cost, o.retailPrice], [2, 760000, 900000]);
+    });
+
+    await t.test('edit: totals, stock, khata, cash and cost follow; a payment made later is kept and moves with the supplier', async () => {
+        ok(await h.post(`/api/purchases/${p2.id}/pay`, { amount: 10000 }), 'pay later');
+        assert.equal(await cash(), -30000);
+        assert.equal(await balance(vA), 60000 + 31500 - 30000);
+        const e = ok(await h.put('/api/purchases/' + p2.id, { vendorId: vB.id, items: [{ productId: soap.id, qty: 8, cost: 6500 }], paid: 15000, note: 'corrected' }), 'edit');
+        assert.deepEqual([e.id, e.number, e.total, e.paid, e.due, e.status, e.vendorName, e.note], [p2.id, p2.number, 52000, 25000, 27000, 'PARTIAL', 'Vendor B', 'corrected']);
+        assert.equal(new Date(e.createdAt).getTime(), new Date(p2.createdAt).getTime(), 'same createdAt');
+        const detail = ok(await h.get('/api/purchases/' + p2.id), 'detail');
+        assert.equal(detail.items.length, 1);
+        assert.equal(detail.items[0].qty, 8);
+        assert.equal(detail.laterPaid, 10000);
+        const s = await product(soap.id);
+        assert.deepEqual([s.stock, s.cost, s.retailPrice], [10 + 10 + 8, 6500, 8000]);
+        assert.equal(await balance(vA), 60000, 'only P1 is owed to A');
+        assert.equal(await balance(vB), 27000);
+        assert.equal(await cash(), -25000, 'Rs 150 with the purchase + Rs 100 paid later');
+        const led = (await h.get(`/api/parties/${vB.id}/ledger`)).data.entries;
+        assert.deepEqual(led.map(x => [x.type, x.debit, x.credit]).sort(), [['PAYMENT_OUT', 10000, 0], ['PAYMENT_OUT', 15000, 0], ['PURCHASE', 0, 52000]]);
+        const log = await costLog(soap.id);
+        assert.deepEqual([log[0].oldPrice, log[0].newPrice, log[0].note], [6300, 6500, `Purchase ${p2.number} edited`]);
+        assert.equal((await h.get('/api/purchases')).data.filter(x => x.id === p2.id).length, 1);
+    });
+
+    await t.test('editing an older purchase does not make it the latest rate', async () => {
+        ok(await h.put('/api/purchases/' + p1.id, { vendorId: vA.id, date: '2026-11-01', items: [{ productId: soap.id, qty: 10, cost: 5500 }] }), 'edit p1');
+        const s = await product(soap.id);
+        assert.deepEqual([s.cost, s.stock], [6500, 28]);
+        assert.equal(await balance(vA), 55000);
+        assert.equal(new Date(ok(await h.get('/api/purchases/' + p1.id), 'p1').date).toISOString(), new Date(p1.date).toISOString(), 'the same day keeps its time');
+    });
+
+    await t.test('delete: stock, khata and every payment on it go back (cash too); cost goes to the latest remaining purchase, then back to before', async () => {
+        ok(await h.del('/api/purchases/' + p2.id), 'delete p2');
+        assert.equal((await h.get('/api/purchases/' + p2.id)).status, 404);
+        let s = await product(soap.id);
+        assert.deepEqual([s.stock, s.cost, s.retailPrice], [20, 5500, 8000]);
+        assert.equal(await balance(vB), 0);
+        assert.equal(await cash(), 0, 'the money paid with it and later comes back');
+        assert.equal((await h.get(`/api/parties/${vB.id}/ledger`)).data.entries.length, 0);
+        ok(await h.del('/api/purchases/' + p1.id), 'delete p1');
+        s = await product(soap.id);
+        assert.deepEqual([s.stock, s.cost], [10, 5000], 'no purchase left: the cost before the first one');
+        assert.equal(await balance(vA), 0);
+        assert.equal((await h.get('/api/purchases')).data.filter(x => x.id === p1.id || x.id === p2.id).length, 0);
+        const audit = (await h.get(`/api/admin/audit?tenantId=${h.tenantId}&q=purchases.`, h.adminToken)).data;
+        assert.ok(audit.some(a => a.action === 'purchases.update') && audit.some(a => a.action === 'purchases.delete'));
+    });
+
+    await t.test('refused: a purchase with a return; paid more than the new total; a date after a later payment', async () => {
+        const r = ok(await h.post('/api/purchases', { vendorId: vA.id, items: [{ productId: soap.id, qty: 5, cost: 6000 }] }), 'p3');
+        const item = ok(await h.get('/api/purchases/' + r.id), 'p3 detail').items[0];
+        ok(await h.post(`/api/purchases/${r.id}/returns`, { items: [{ purchaseItemId: item.id, qty: 1 }] }), 'return');
+        const ed = await h.put('/api/purchases/' + r.id, { vendorId: vA.id, items: [{ productId: soap.id, qty: 5, cost: 6000 }] });
+        assert.equal(ed.status, 400);
+        assert.match(ed.data.error, /return/);
+        assert.equal((await h.del('/api/purchases/' + r.id)).status, 400);
+
+        const q = ok(await h.post('/api/purchases', { vendorId: vA.id, date: '2026-11-10', items: [{ productId: soap.id, qty: 2, cost: 6000 }] }), 'p4');
+        ok(await h.post(`/api/purchases/${q.id}/pay`, { amount: 10000, date: '2026-11-12' }), 'pay p4');
+        const over = await h.put('/api/purchases/' + q.id, { vendorId: vA.id, date: '2026-11-10', items: [{ productId: soap.id, qty: 1, cost: 6000 }], paid: 0 });
+        assert.equal(over.status, 400, 'Rs 100 paid later > new total Rs 60');
+        const late = await h.put('/api/purchases/' + q.id, { vendorId: vA.id, date: '2026-11-13', items: [{ productId: soap.id, qty: 2, cost: 6000 }] });
+        assert.equal(late.status, 400, 'cannot move after its payment');
+        assert.equal(ok(await h.get('/api/purchases/' + q.id), 'p4').total, 12000, 'nothing changed');
+    });
+
+    await t.test('stock already sold: SHORT unless forced (edit and delete)', async () => {
+        const rice = (await h.post('/api/inventory/products', { name: 'Rice', retailPrice: 20000, cost: 0, baseUnitId: pcs.id })).data;
+        const r = ok(await h.post('/api/purchases', { vendorId: vA.id, items: [{ productId: rice.id, qty: 10, cost: 15000 }] }), 'rice');
+        ok(await h.post('/api/pos/sales', { items: [{ productId: rice.id, qty: 8 }], payments: [{ method: 'CASH', amount: 160000 }] }), 'sale');
+        const ed = await h.put('/api/purchases/' + r.id, { vendorId: vA.id, items: [{ productId: rice.id, qty: 5, cost: 15000 }] });
+        assert.equal(ed.status, 400);
+        assert.equal(ed.data.code, 'SHORT');
+        const del = await h.del('/api/purchases/' + r.id);
+        assert.equal(del.status, 400);
+        assert.equal(del.data.code, 'SHORT');
+        assert.match(del.data.error, /Rice \(-8\)/);
+        assert.equal((await product(rice.id)).stock, 2, 'nothing changed');
+        ok(await h.put('/api/purchases/' + r.id, { vendorId: vA.id, items: [{ productId: rice.id, qty: 9, cost: 15000 }] }), 'a smaller cut that stays above zero needs no force');
+        ok(await h.del('/api/purchases/' + r.id + '?force=1'), 'forced delete');
+        const x = await product(rice.id);
+        assert.deepEqual([x.stock, x.cost], [-8, 0]);
+    });
+
+    await t.test('serials: an edit can swap serials; a sold serial blocks edit and delete', async () => {
+        const phone = (await h.post('/api/inventory/products', { name: 'Phone', type: 'SERIAL', retailPrice: 5000000, baseUnitId: pcs.id })).data;
+        const r = ok(await h.post('/api/purchases', { vendorId: vA.id, items: [{ productId: phone.id, qty: 2, cost: 4000000, serials: 'SN-1\nSN-2' }] }), 'phones');
+        ok(await h.put('/api/purchases/' + r.id, { vendorId: vA.id, items: [{ productId: phone.id, qty: 2, cost: 4000000, serials: 'SN-1\nSN-3' }] }), 'swap');
+        const inStock = (await h.get(`/api/inventory/products/${phone.id}/serials`)).data.map(s => s.serial);
+        assert.deepEqual(inStock, ['SN-1', 'SN-3']);
+        ok(await h.post('/api/pos/sales', { items: [{ productId: phone.id, qty: 1, serial: 'SN-3' }], payments: [{ method: 'CASH', amount: 5000000 }] }), 'sell one');
+        assert.equal((await h.put('/api/purchases/' + r.id, { vendorId: vA.id, items: [{ productId: phone.id, qty: 2, cost: 4000000, serials: 'SN-1\nSN-3' }] })).status, 400);
+        assert.equal((await h.del('/api/purchases/' + r.id + '?force=1')).status, 400);
+    });
 });

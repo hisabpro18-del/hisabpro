@@ -81,7 +81,7 @@
                 <div class="flex items-center gap-2">${headerExtra}<button class="btn-icon !w-8 !h-8 border-0" data-close aria-label="Close">${icon('x')}</button></div>
               </div>` : ''}
               <div class="flex-1 overflow-y-auto thin-scroll px-6 py-5" data-body>${body}</div>
-              ${footer ? html`<div class="flex items-center justify-end gap-2 px-6 py-4 border-t border-line bg-surface-2/60 rounded-b-2xl" data-footer>${footer}</div>` : ''}
+              ${footer ? html`<div class="flex flex-wrap items-center justify-end gap-2 px-6 py-4 border-t border-line bg-surface-2/60 rounded-b-2xl" data-footer>${footer}</div>` : ''}
             </div>`);
         root.appendChild(wrap);
         const panel = wrap.lastElementChild;
@@ -367,7 +367,8 @@
             root.insertAdjacentHTML('afterbegin', `<style>@page { margin: 2mm 4mm; } .receipt.w58, .receipt.w80 { font-size: ${size}px;${rc.boldText === true ? ' font-weight: 700;' : ''} }</style>`);
         }
         // let barcodes / images render before printing
-        const silent = window.hpDesktop && HP.session && HP.session.settings && HP.session.settings.receipt && HP.session.settings.receipt.autoPrint;
+        // (not a bill printed on the other paper by choice — Print A4 / Print Thermal: the dialog opens so its printer can be picked)
+        const silent = window.hpDesktop && HP.session && HP.session.settings && HP.session.settings.receipt && HP.session.settings.receipt.autoPrint && !root.querySelector('[data-pick-printer]');
         setTimeout(() => { if (HP.ui.afterPrintRender) HP.ui.afterPrintRender(root); setTimeout(() => (HP.native && HP.native.isApp() ? HP.native.print(root) : silent ? silentPrint() : window.print()), 150); }, 50);
         // Auto-Print on Save (Windows app): if the printer refuses, say so and open the normal print dialog
         function silentPrint() {
