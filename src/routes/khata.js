@@ -15,9 +15,13 @@ const dates = require('../lib/dates');
 const router = express.Router();
 router.use(authenticate);
 
-const VIEW = can('parties.manage', 'sales.create', 'finance.manage', 'reports.view');
-const MANAGE = can('parties.manage', 'finance.manage', 'sales.create');
-const RECEIVE = can('sales.create', 'parties.manage', 'finance.manage');
+// The udhaar ledger and customer balances are for users given "Udhar ledger & customer balances" (khata.view) — not
+// for a cashier by default. A cashier still shares a bill on WhatsApp from the POS (message templates and the message
+// log only, no balances). Vendor entries and pay-by dates need "Vendor details" (vendors.manage).
+const VIEW = can('khata.view');
+const MANAGE = can('khata.view');
+const RECEIVE = can('khata.view');
+const SHARE = can('khata.view', 'sales.create');
 const tzOf = async t => (await settings.get(t, 'localization')).timezone || 'Asia/Karachi';
 
 async function vendor(t, id) {
@@ -27,7 +31,15 @@ async function vendor(t, id) {
 }
 const numbering = require('../services/numbering');
 const Perms = require('../../public/js/shared/permissions');
-const LEDGER = can('parties.manage', 'finance.manage');
+// khata entries: a customer's (udhaar given) needs the khata and customers or finance; a vendor's (goods received, return
+// / credit) needs Vendor details — checked per entry by entryAllowed()
+const LEDGER = can('parties.manage', 'finance.manage', 'vendors.manage');
+const DUES = can('vendors.manage');
+function entryAllowed(req, type) {
+    const ok = type === 'VENDOR' ? Perms.has(req.user, 'vendors.manage')
+        : Perms.has(req.user, 'khata.view') && (Perms.has(req.user, 'parties.manage') || Perms.has(req.user, 'finance.manage'));
+    if (!ok) throw new HttpError(403, 'You do not have permission for this. Ask the shop owner or HisabPro to change your access.');
+}
 
 async function customer(t, id) {
     const p = await prisma.party.findFirst({ where: { id: String(id || ''), tenantId: t, type: 'CUSTOMER', deletedAt: null } });
@@ -52,7 +64,7 @@ router.get('/summary', VIEW, async (req, res) => {
     const tz = await tzOf(t);
     const today = K.today(tz);
     const dayRange = dates.range('today', { tz });
-    const seesDues = ['parties.manage', 'finance.manage'].some(k => Perms.has(req.user, k));
+    const seesDues = ['vendors.manage', 'finance.manage'].some(k => Perms.has(req.user, k));
     // independent reads go together (each one is a trip to the database)
     const [parties, sums, lastPay, lastSale, promises, collected, sentToday, dues] = await Promise.all([
         prisma.party.findMany({ where: { tenantId: t, type: 'CUSTOMER', deletedAt: null }, orderBy: { name: 'asc' } }),
@@ -240,7 +252,7 @@ async function bumpPromise(t, kind, refId) {
 }
 
 // a WhatsApp chat was opened with this message (it is sent from the shop's own WhatsApp)
-router.post('/messages/log', MANAGE, async (req, res) => {
+router.post('/messages/log', SHARE, async (req, res) => {
     const t = req.user.tenantId;
     const b = req.body || {};
     const kind = oneOf(b.kind, KINDS, 'Kind', 'CUSTOM');
@@ -278,7 +290,13 @@ const pub = async t => {
     const m = await settings.get(t, 'messaging');
     return { ...m, hasApiKey: !!(await sms.secret(t, 'smsApiKey')), hasApiSecret: !!(await sms.secret(t, 'smsApiSecret')), defaults: settings.DEFAULTS.messaging, desktop: isDesktop };
 };
-router.get('/messaging', VIEW, async (req, res) => res.json(await pub(req.user.tenantId)));
+// templates for everyone who sends a bill or reminder; the SMS gateway set-up only for those who change settings
+const TEMPLATE_KEYS = ['language', 'smsEnabled', 'provider', 'promiseUr', 'promiseEn', 'balanceUr', 'balanceEn', 'thanksUr', 'thanksEn', 'billUr', 'billEn'];
+router.get('/messaging', can('khata.view', 'sales.create', 'settings.manage'), async (req, res) => {
+    const m = await pub(req.user.tenantId);
+    if (Perms.has(req.user, 'settings.manage')) return res.json(m);
+    res.json({ ...Object.fromEntries(TEMPLATE_KEYS.filter(k => m[k] !== undefined).map(k => [k, m[k]])), defaults: m.defaults });
+});
 router.put('/messaging', can('settings.manage'), async (req, res) => {
     const t = req.user.tenantId;
     const b = { ...(req.body || {}) };
@@ -358,6 +376,7 @@ router.post('/entries', LEDGER, async (req, res) => {
     const b = req.body || {};
     const kind = oneOf(String(b.kind || '').toUpperCase() || undefined, Object.keys(ENTRY_KINDS), 'Entry type');
     const def = ENTRY_KINDS[kind];
+    entryAllowed(req, def.type);
     const party = def.type === 'CUSTOMER' ? await customer(t, b.partyId) : await vendor(t, b.partyId);
     const v = await readEntry(t, b, def);
     const out = await withTx(t, tx => writeEntry(tx, t, kind, party, v, req.user.id));
@@ -375,6 +394,7 @@ router.put('/entries/:id', LEDGER, async (req, res) => {
     if (!old) throw new HttpError(404, 'Entry not found.');
     const def = ENTRY_KINDS[old.type];
     if (!def) throw new HttpError(400, 'Only "udhaar given", "goods received" and "return / credit" entries can be changed here. Correct the sale, purchase or payment instead.');
+    entryAllowed(req, def.type);
     const party = def.type === 'CUSTOMER' ? await customer(t, old.partyId) : await vendor(t, old.partyId);
     const b = req.body || {};
     const v = await readEntry(t, { amount: b.amount, date: b.date, dueDate: b.dueDate, note: b.note !== undefined ? b.note : old.note === def.label ? '' : old.note, docNo: b.docNo !== undefined ? b.docNo : old.docNo }, def);
@@ -406,6 +426,7 @@ router.delete('/entries/:id', LEDGER, async (req, res) => {
     const e = await prisma.ledgerEntry.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null } });
     if (!e) throw new HttpError(404, 'Entry not found.');
     if (!ENTRY_KINDS[e.type]) throw new HttpError(400, 'Only "udhaar given", "goods received" and "return / credit" entries can be removed here. Correct the sale, purchase or payment instead.');
+    entryAllowed(req, ENTRY_KINDS[e.type].type);
     const now = new Date();
     await withTx(t, async tx => {
         await tx.ledgerEntry.update({ where: { id: e.id }, data: { deletedAt: now } });
@@ -424,7 +445,7 @@ const dueView = (d, party, balance, today) => ({
     id: d.id, partyId: d.partyId, name: party ? party.name : '', phone: party ? party.phone : '', amount: N(d.amount), dueDate: d.dueDate, note: d.note,
     status: d.status === 'PENDING' && d.dueDate < today ? 'OVERDUE' : d.status, daysLeft: K.daysBetween(today, d.dueDate), balance, refId: d.refId, paidAt: d.paidAt, createdAt: d.createdAt,
 });
-router.get('/dues', LEDGER, async (req, res) => {
+router.get('/dues', DUES, async (req, res) => {
     const t = req.user.tenantId;
     const today = K.today(await tzOf(t));
     const view = oneOf(req.query.view || 'pending', ['pending', 'today', 'overdue', 'upcoming', 'paid', 'all'], 'View');
@@ -450,7 +471,7 @@ router.get('/dues', LEDGER, async (req, res) => {
     const parties = Object.fromEntries(partyRows.map(p => [p.id, p]));
     res.json({ today, rows: list.map(d => dueView(d, parties[d.partyId], bal[d.partyId] || 0, today)), complete: list.length < take, counts });
 });
-router.post('/dues', LEDGER, async (req, res) => {
+router.post('/dues', DUES, async (req, res) => {
     const t = req.user.tenantId;
     const b = req.body || {};
     const party = await vendor(t, b.partyId);
@@ -465,7 +486,7 @@ router.post('/dues', LEDGER, async (req, res) => {
     await audit(req, { action: 'khata.vendor_due', summary: `Pay "${party.name}" ${K.rs(amount)} by ${day}` });
     res.json({ id: d.id });
 });
-router.patch('/dues/:id', LEDGER, async (req, res) => {
+router.patch('/dues/:id', DUES, async (req, res) => {
     const t = req.user.tenantId;
     const d = await prisma.vendorDue.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null } });
     if (!d) throw new HttpError(404, 'Payment reminder not found.');

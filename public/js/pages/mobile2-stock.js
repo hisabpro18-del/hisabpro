@@ -168,15 +168,17 @@ async function productActions(id, onDone) {
             ui.field({ label: 'Purchase rate', name: 'cost', money: true, value: p.cost, half: true, attr: { inputmode: 'decimal' } }),
             ui.field({ label: 'Sale price', name: 'retailPrice', money: true, value: p.retailPrice, half: true, attr: { inputmode: 'decimal' } }),
             ui.field({ label: 'Wholesale price', name: 'wholesalePrice', money: true, value: p.wholesalePrice || '', half: true, attr: { inputmode: 'decimal' } }),
-            ui.field({ label: 'Low stock level', name: 'reorderLevel', type: 'number', value: p.reorderLevel, half: true })),
+            // low-stock alert: empty = no alert (there is no automatic quantity)
+            ui.field({ label: 'Low stock alert', name: 'stockAlert', type: 'number', value: p.stockAlert === null || p.stockAlert === undefined ? '' : p.stockAlert, half: true, placeholder: 'Not set', attr: { step: 'any', min: '0', inputmode: 'decimal' } }),
+            ui.field({ label: 'Alert on', name: 'stockAlertOn', type: 'switch', value: p.stockAlertOn !== false, half: true })),
         onMount: (form, d) => d.el.querySelector('[data-delete]').addEventListener('click', async () => {
             if (!(await M().sure(`${t('Delete product')} "${p.name}"? ${t('It is no longer sold or listed; its sales and stock history are kept.')}`, { ok: t('Delete'), danger: true }))) return;
             try { await api.del('/api/inventory/products/' + p.id); d.close(); ui.toast(t('Deleted')); await onDone(); } catch (err) { ui.fail(err); }
         }),
         async onSubmit(v, d) {
             if (!(await M().sure(`${t('Save the changes to')} "${v.name}"?`))) return;
-            await api.put('/api/inventory/products/' + p.id, { ...p, expiryDate: p.expiryDate ? String(p.expiryDate).slice(0, 10) : '', name: v.name, sku: v.sku, barcode: v.barcode, cost: v.cost, retailPrice: v.retailPrice, wholesalePrice: v.wholesalePrice || null, reorderLevel: v.reorderLevel,
-                altUnits: (p.altUnits || []).map(u => ({ unitId: u.unitId, factor: u.factor, price: u.price })), variants: (p.variants || []).map(x => ({ id: x.id, colorId: x.colorId, sizeId: x.sizeId, sku: x.sku, barcode: x.barcode, active: x.active })), serials: '' });
+            await api.put('/api/inventory/products/' + p.id, { ...p, expiryDate: p.expiryDate ? String(p.expiryDate).slice(0, 10) : '', name: v.name, sku: v.sku, barcode: v.barcode, cost: v.cost, retailPrice: v.retailPrice, wholesalePrice: v.wholesalePrice || null, stockAlert: v.stockAlert === '' || v.stockAlert === undefined ? null : Number(v.stockAlert), stockAlertOn: v.stockAlertOn !== false,
+                altUnits: (p.altUnits || []).map(u => ({ unitId: u.unitId, factor: u.factor, price: u.price })), variants: (p.variants || []).map(x => ({ id: x.id, colorId: x.colorId, sizeId: x.sizeId, flavorId: x.flavorId, sku: x.sku, barcode: x.barcode, active: x.active })), serials: '' });
             d.close(); ui.toast(t('Saved')); await onDone();
         },
     });
@@ -187,7 +189,7 @@ async function productActions(id, onDone) {
 // then Update at the bottom: stock in is saved as ONE entry and its slip (only those items) is offered for WhatsApp /
 // print; stock out opens the dispatch form with those items filled in (where to, driver's mobile).
 HP.page('/m/stock', {
-    title: 'Godowns', mobile: true, perm: ['inventory.add', 'inventory.edit'],
+    title: 'Godowns', mobile: true, perm: 'godowns.manage',
     async render(el, params, query) {
         let locs = (await api.get('/api/stock/locations')).filter(l => l.active !== false);
         const godowns = () => locs.filter(l => l.kind === 'GODOWN');
@@ -359,7 +361,7 @@ function productPicker(root, products, onPick) {
 
 // ═════════════════════════ Add Godown Stock (home quick action) ═════════════════════════
 HP.page('/m/stock/add', {
-    title: 'Add Godown Stock', mobile: true, perm: ['inventory.add', 'inventory.edit'],
+    title: 'Add Godown Stock', mobile: true, perm: 'godowns.manage',
     async render(el, params, query) {
         let [locs, units] = await Promise.all([api.get('/api/stock/locations'), api.get('/api/inventory/master/units').catch(() => [])]);
         locs = locs.filter(l => l.active !== false && l.kind === 'GODOWN');
@@ -432,7 +434,7 @@ HP.page('/m/stock/add', {
 
 // ═════════════════════════ Transport Adda (stations / cargo terminals) ═════════════════════════
 HP.page('/m/addas', {
-    title: 'Transport Adda', mobile: true, perm: ['inventory.add', 'inventory.edit'],
+    title: 'Transport Adda', mobile: true, perm: 'godowns.manage',
     async render(el, params, query) {
         let locs = (await api.get('/api/stock/locations')).filter(l => l.active !== false);
         const addas = () => locs.filter(l => l.kind === 'ADDA');

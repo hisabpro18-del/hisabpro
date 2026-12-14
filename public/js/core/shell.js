@@ -7,19 +7,19 @@
     const NAV = [
         { label: 'Dashboard', href: '/dashboard', iconName: 'grid', perm: 'reports.view' },
         { label: 'POS Terminal', href: '/pos', iconName: 'cart', perm: 'sales.create' },
-        { label: 'Stock & Price Management', href: '/stock-price', iconName: 'tag', perm: ['inventory.edit', 'inventory.add', 'purchases.manage', 'reports.view'] },
-        { label: 'Product Cost Price List', href: '/cost-prices', iconName: 'coins', perm: ['inventory.edit', 'inventory.add', 'purchases.manage', 'reports.view'] },
-        { label: 'Godown Management', href: '/godowns', iconName: 'building', perm: ['inventory.add', 'inventory.edit', 'reports.view'], prefix: true },
+        { label: 'Stock & Price Management', href: '/stock-price', iconName: 'tag', perm: ['inventory.edit', 'inventory.add', 'purchases.manage', 'reports.view'], prefix: true },
+        { label: 'Product Cost Price List', href: '/cost-prices', iconName: 'coins', perm: 'cost.view' },
+        { label: 'Godown Management', href: '/godowns', iconName: 'building', perm: 'godowns.manage', prefix: true },
         { divider: true },
-        { group: 'Sales', iconName: 'trending', items: [['Sales', '/sales', 'sales.view'], ['Sales Return', '/sales-return', 'sales.delete']] },
+        { group: 'Sales', iconName: 'trending', items: [['Sales', '/sales', ['sales.view', 'sales.create']], ['Sales Return', '/sales-return', ['sales.delete', 'sales.create']]] },
         { group: 'Purchasing', iconName: 'bag', items: [['Purchases', '/purchases', 'purchases.manage'], ['Purchase Return', '/purchase-return', 'purchases.manage']] },
-        { group: 'Inventory', iconName: 'box', items: [['Products', '/products', ['inventory.add', 'inventory.edit']], ['Categories', '/categories', ['inventory.add', 'inventory.edit']], ['Brands / Companies', '/brands', ['inventory.add', 'inventory.edit']], ['Units', '/inventory/units', ['inventory.add', 'inventory.edit']], ['Colors', '/inventory/colors', ['inventory.add', 'inventory.edit']], ['Sizes', '/inventory/sizes', ['inventory.add', 'inventory.edit']], ['Print Barcodes', '/inventory/barcodes', ['inventory.add', 'inventory.edit']]] },
-        { group: 'Khata (Udhaar)', iconName: 'handCoins', items: [['Khata Book', '/khata', ['parties.manage', 'sales.create', 'finance.manage']], ['Promises & Reminders', '/khata/reminders', ['parties.manage', 'finance.manage', 'sales.create']], ['Day Close', '/day-close', ['sales.create', 'finance.manage']]] },
-        { group: 'Parties', iconName: 'users', items: [['Customers', '/customers', 'parties.manage'], ['Vendors', '/vendors', 'parties.manage']] },
-        { group: 'Reports', iconName: 'chart', items: [['Reports', '/reports', 'reports.view'], ['Profit & Loss', '/reports/profit-loss', 'reports.view'], ['Product Performance', '/reports/product-performance', 'reports.view'], ['Bill-Wise Profit', '/reports/bill-profit', 'reports.view'], ['Reminders', '/reminders', 'reports.view']] },
+        { group: 'Inventory', iconName: 'box', items: [['Products', '/products', ['inventory.add', 'inventory.edit']], ['Categories', '/categories', ['inventory.add', 'inventory.edit']], ['Brands / Companies', '/brands', ['inventory.add', 'inventory.edit']], ['Units', '/inventory/units', ['inventory.add', 'inventory.edit']], ['Colors', '/inventory/colors', ['inventory.add', 'inventory.edit']], ['Sizes', '/inventory/sizes', ['inventory.add', 'inventory.edit']], ['Flavours', '/inventory/flavors', ['inventory.add', 'inventory.edit']], ['Print Barcodes', '/inventory/barcodes', ['inventory.add', 'inventory.edit']]] },
+        { group: 'Khata (Udhaar)', iconName: 'handCoins', items: [['Khata Book', '/khata', 'khata.view'], ['Promises & Reminders', '/khata/reminders', 'khata.view'], ['Day Close', '/day-close', ['sales.create', 'finance.manage']]] },
+        { group: 'Parties', iconName: 'users', items: [['Customers', '/customers', 'parties.manage'], ['Vendors', '/vendors', 'vendors.manage']] },
+        { group: 'Reports', iconName: 'chart', items: [['Reports', '/reports', 'reports.view'], ['Profit & Loss', '/reports/profit-loss', 'cost.view'], ['Product Performance', '/reports/product-performance', 'reports.view'], ['Bill-Wise Profit', '/reports/bill-profit', 'cost.view'], ['Best Selling Products', '/reports/best-sellers', 'reports.view'], ['Inactive Customers', '/reports/inactive-customers', ['reports.view', 'parties.manage']], ['User-wise Sales', '/reports/user-sales', ['sales.create', 'sales.view', 'reports.view']], ['Reminders', '/reminders', 'reports.view']] },
         { group: 'HRM & PAYROLL', iconName: 'users', special: true, items: [['HR Dashboard', '/hrm/dashboard', 'hrm.manage', 'grid'], ['Employees', '/hrm/employees', 'hrm.manage', 'users'], ['Attendance & Shifts', '/hrm/attendance', 'hrm.manage', 'clock'], ['Leave Management', '/hrm/leaves', 'hrm.manage', 'calendar'], ['Payroll & Advances', '/hrm/payroll', 'hrm.manage', 'dollar'], ['Recruitment', '/hrm/recruitment', 'hrm.manage', 'briefcase'], ['Performance & Assets', '/hrm/performance', 'hrm.manage', 'star']] },
         { group: 'Finance', iconName: 'wallet', items: [['Payments In/Out', '/payments', 'finance.manage'], ['Capital & Equity', '/finance/capital', 'finance.manage'], ['Banks & Cash', '/banks', 'finance.manage'], ['Cheques', '/cheques', 'finance.manage'], ['Expenses', '/expenses', 'finance.manage'], ['Taxes & Duties', '/finance/taxes', 'finance.manage']] },
-        { group: 'Administration', iconName: 'settings', items: [['Users', '/users', 'settings.manage'], ['Settings', '/settings', 'settings.manage'], ['Database Backups', '/administration/backups', 'settings.manage']] },
+        { group: 'Administration', iconName: 'settings', items: [['Users', '/users', 'users.manage'], ['Settings', '/settings', 'settings.manage'], ['Database Backups', '/administration/backups', 'settings.manage']] },
     ];
     const ADMIN_NAV = [
         { label: 'Dashboard', href: '/admin', iconName: 'grid' },
@@ -69,11 +69,18 @@
           </div>
           <nav class="flex-1 overflow-y-auto thin-scroll px-3 py-3 space-y-0.5">${body}</nav>
           <div class="border-t border-line p-3">
-            <div class="flex items-center gap-3 px-1 pb-3"><div class="flex h-9 w-9 items-center justify-center rounded-full bg-surface-2 font-semibold text-muted">${(s.name || s.email || '?').charAt(0).toUpperCase()}</div>
-              <div class="min-w-0"><div class="truncate text-sm font-semibold">${s.name || s.email}</div><div class="text-xs text-muted">${s.impersonatedBy ? 'Administrator (as owner)' : s.roleLabel}</div></div></div>
+            ${s.impersonatedBy || !s.tenantId
+                ? html`<div class="flex items-center gap-3 px-1 pb-3">${avatar(s)}<div class="min-w-0"><div class="truncate text-sm font-semibold">${s.name || s.email}</div><div class="text-xs text-muted">${s.impersonatedBy ? 'Administrator (as owner)' : s.roleLabel}</div></div></div>`
+                : html`<a href="/profile" data-link class="${cls('mb-2 flex items-center gap-3 rounded-xl px-1 py-1.5 hover:bg-surface-2', { 'bg-surface-2': path === '/profile' })}" title="${t('My Profile')}">${avatar(s)}
+                    <div class="min-w-0 flex-1"><div class="truncate text-sm font-semibold">${s.name || s.email}</div><div class="text-xs text-muted">${s.roleLabel} · ${t('My Profile')}</div></div>${icon('chevronRight', 'w-4 h-4 text-faint rtl:rotate-180')}</a>`}
             <button type="button" class="btn btn-outline w-full" data-signout>${icon('logout')}${t('Sign out')}</button>
           </div>`;
     }
+
+    // the signed-in user's photo (My Profile), else their first letter
+    const avatar = (u, size = 'h-9 w-9') => (u.photoUrl
+        ? html`<img src="${u.photoUrl}" alt="" class="${size} shrink-0 rounded-full border border-line object-cover">`
+        : html`<div class="flex ${size} shrink-0 items-center justify-center rounded-full bg-surface-2 font-semibold text-muted">${(u.name || u.email || '?').charAt(0).toUpperCase()}</div>`);
 
     function topbar() {
         const s = HP.session;
@@ -197,5 +204,5 @@
     // the POS can hide the left menu on wide screens (its products then use the width); every other page shows it
     function setNavHidden(v) { const sb = document.getElementById('sidebar'); if (sb) sb.classList.toggle('lg:hidden', !!v); }
 
-    HP.shell = { render, reset, setNet, applyTheme, setNavHidden, NAV, PALETTES, can };
+    HP.shell = { render, reset, setNet, applyTheme, setNavHidden, NAV, PALETTES, can, avatar };
 })();

@@ -98,10 +98,13 @@ test('parties: customers, vendors, opening balances, statements, credit limits, 
         assert.equal(s.status, 200);
         assert.equal(s.data.length, 1);
         for (const k of ['id', 'type', 'name', 'phone', 'group', 'creditLimit', 'balance', 'notes']) assert.ok(k in s.data[0], k);
-        assert.equal(s.data[0].balance, 999999);
+        assert.equal(s.data[0].balance, null, 'customer balances are the udhaar ledger: not for a cashier by default');
+        const withKhata = await h.user('CASHIER', ['sales.create', 'khata.view']);
+        assert.equal((await h.get('/api/parties?type=CUSTOMER&q=bil', withKhata)).data[0].balance, 999999);
         const add = await h.post('/api/parties', { type: 'CUSTOMER', name: 'Quick Add', phone: '0333', openingBalance: 5000, creditLimit: 100 }, cashier);
         assert.equal(add.status, 200, JSON.stringify(add.data));
-        assert.equal(add.data.balance, 0, 'a cashier cannot set an opening balance');
+        assert.equal(add.data.balance, null, 'a cashier does not see balances');
+        assert.equal((await h.get(`/api/parties/${add.data.id}/ledger`)).data.balance, 0, 'a cashier cannot set an opening balance');
         assert.equal(add.data.creditLimit, 0);
         assert.equal((await h.get('/api/parties/' + add.data.id, cashier)).status, 200);
         assert.equal((await h.get('/api/parties?type=VENDOR', cashier)).status, 403);

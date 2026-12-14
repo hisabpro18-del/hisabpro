@@ -48,10 +48,47 @@
             go.disabled = true; err.classList.add('hidden');
             try {
                 const r = await api.post('/api/auth/login', { email, password });
+                if (r.needCode) return showCode(r.ticket, email);
                 api.setToken(r.token);
                 localStorage.removeItem('hp.adminToken');
                 await start();
             } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); go.disabled = false; }
+        });
+    }
+
+    // two-step sign-in: the 6-digit code from the authenticator app, after the right password
+    function showCode(ticket, email) {
+        app().innerHTML = String(centered(html`
+          <div class="flex flex-col items-center text-center">
+            <div class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-accent-soft text-accent">${icon('shield', 'w-7 h-7')}</div>
+            <h1 class="text-xl font-bold">${t('Two-step sign-in')}</h1>
+            <p class="mt-1.5 text-sm text-muted">${t('Open your authenticator app and type the 6-digit code for HisabPro')}${email ? html`<br><span class="text-xs">${email}</span>` : ''}</p>
+          </div>
+          <form class="mt-6 space-y-4" data-code novalidate>
+            <input class="input h-12 bg-white/60 text-center text-2xl tracking-[0.4em]" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••" aria-label="${t('Code')}" autofocus>
+            <div data-err class="hidden rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"></div>
+            <div class="flex gap-2"><button type="button" class="btn btn-outline flex-1" data-back>${t('Back')}</button><button class="btn btn-primary flex-1" data-go>${t('Verify')}</button></div>
+          </form>`));
+        const root = app();
+        bindThemeButtons(root);
+        const f = root.querySelector('[data-code]'), err = root.querySelector('[data-err]'), go = root.querySelector('[data-go]'), box = f.querySelector('[name=code]');
+        setTimeout(() => box.focus());
+        root.querySelector('[data-back]').addEventListener('click', () => showLogin());
+        box.addEventListener('input', () => { box.value = box.value.replace(/\D/g, '').slice(0, 6); if (box.value.length === 6) f.requestSubmit(); });
+        f.addEventListener('submit', async e => {
+            e.preventDefault();
+            if (go.disabled) return;
+            if (!/^\d{6}$/.test(box.value)) { err.textContent = t('Type the 6 digits.'); err.classList.remove('hidden'); box.focus(); return; }
+            go.disabled = true; err.classList.add('hidden');
+            try {
+                const r = await api.post('/api/auth/login/code', { ticket, code: box.value });
+                api.setToken(r.token);
+                localStorage.removeItem('hp.adminToken');
+                await start();
+            } catch (ex) {
+                if (ex.status === 401) return showLogin(ex.message);
+                err.textContent = ex.message; err.classList.remove('hidden'); go.disabled = false; box.select();
+            }
         });
     }
 
@@ -98,6 +135,7 @@
             <div><label class="label">HisabPro server address</label><input class="input" name="serverUrl" value="${desktop.serverUrl || ''}" placeholder="https://hisabpro.com"></div>
             <div><label class="label">Owner / manager email</label><input class="input" name="email" type="email" autofocus></div>
             <div><label class="label">Password</label><input class="input" name="password" type="password"></div>
+            <div><label class="label">Two-step code <span class="text-xs font-normal text-muted">(only if two-step sign-in is on for this account)</span></label><input class="input" name="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 digits"></div>
             <div><label class="label">Name of this PC</label><input class="input" name="name" placeholder="Counter 1" value="Counter 1"></div>
             <div data-err class="${message ? '' : 'hidden'} rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">${message || ''}</div>
             <button class="btn btn-primary btn-lg w-full" data-go>Activate this PC</button>
@@ -153,6 +191,7 @@
         if (HP.session.mustChangePassword && !desktop) return showChangePassword();
         if (desktop) HP.shell.setNet({ desktop: true, online: desktop.online, pending: desktop.pending, revoked: desktop.revoked });
         HP.shell.reset();
+        HP.ui.exportGuard();
         if (location.pathname === '/' || location.pathname === '/login') history.replaceState({}, '', home());
         HP.router.render();
     }
@@ -181,7 +220,7 @@
         await start();
     }
     // reload the session (after settings change the shop name / logo)
-    async function refresh() { HP.session = await api.get('/api/auth/me'); if (HP.receipt && HP.receipt.warm) HP.receipt.warm(); HP.shell.render(location.pathname); }
+    async function refresh() { HP.session = await api.get('/api/auth/me'); if (HP.receipt && HP.receipt.warm) HP.receipt.warm(); HP.ui.exportGuard(); HP.shell.render(location.pathname); }
 
     HP.app = { start, home, signOut, signedOut, openWorkspace, backToAdmin, refresh, desktop: () => desktop };
     document.addEventListener('DOMContentLoaded', start);

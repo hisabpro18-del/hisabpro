@@ -50,7 +50,7 @@ function createApp() {
         const status = err instanceof HttpError ? err.status : 500;
         if (status >= 500) console.error(req.method, req.originalUrl, err);
         const body = { error: status >= 500 ? 'Something went wrong on the server. Please try again.' : err.message };
-        for (const k of ['readOnly', 'offlineLimit', 'code']) if (err && err[k]) body[k] = err[k];
+        for (const k of ['readOnly', 'offlineLimit', 'code', 'needApproval']) if (err && err[k]) body[k] = err[k];
         res.status(status).json(body);
     });
     return app;

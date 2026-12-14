@@ -12,7 +12,7 @@ test('settings: read, validated saves, permissions, logo rules, read-only users'
     await t.test('any signed-in user of the client reads the settings', async () => {
         const r = await h.get('/api/settings');
         assert.equal(r.status, 200);
-        assert.deepEqual(Object.keys(r.data).sort(), ['company', 'localization', 'numbering', 'pos', 'receipt']);
+        assert.deepEqual(Object.keys(r.data).sort(), ['backup', 'company', 'localization', 'numbering', 'pos', 'receipt']);
         assert.equal(r.data.company.name, 'Settings Shop');
         assert.equal(r.data.receipt.showLogo, true, 'spec default ON');
         assert.equal(r.data.receipt.showQr, false, 'spec default off');

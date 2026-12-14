@@ -1,7 +1,8 @@
 // Inventory screens: Products (drawer with General Info / Pricing & Units / Inventory & Variants / Advanced), Categories,
-// Brands / Companies, Units, Colors, Sizes, Print Barcodes. Layout and fields follow reference/REFERENCE.md Part 2.
+// Brands / Companies, Units, Colors, Sizes, Flavours, Print Barcodes. Layout and fields follow reference/REFERENCE.md Part 2.
 const { html, raw, icon, api, ui, fmt, t } = HP;
 const has = k => Perms.has(HP.session, k);
+const seeCost = () => has('cost.view'); // cost prices and stock value: "View cost price & profit"
 
 const master = kind => api.get('/api/inventory/master/' + kind);
 const ean13 = () => { const d = '20' + Array.from({ length: 10 }, () => Math.floor(Math.random() * 10)).join(''); const s = d.split('').reduce((a, c, i) => a + Number(c) * (i % 2 ? 3 : 1), 0); return d + ((10 - (s % 10)) % 10); };
@@ -50,8 +51,8 @@ HP.page('/products', {
         });
         ui.on(el, 'click', '[data-uiset]', productUiSettings);
         ui.on(el, 'click', '[data-import]', () => importCsv(load));
-        ui.on(el, 'click', '[data-export]', () => ui.csv('products.csv', ['Name', 'SKU', 'Barcode', 'Type', 'Category', 'Brand', 'Price', 'Wholesale', 'Cost', 'Stock', 'Unit', 'Expiry'],
-            list.map(p => [p.name, p.sku, p.barcode, TYPE_LABEL[p.type], p.category, p.brand, p.retailPrice / 100, p.wholesalePrice ? p.wholesalePrice / 100 : '', p.cost / 100, p.type === 'SERVICE' ? '' : p.stock, p.baseUnit, p.expiryDate ? fmt.ymd(p.expiryDate) : ''])));
+        ui.on(el, 'click', '[data-export]', () => { const c = seeCost(); ui.csv('products.csv', ['Name', 'SKU', 'Barcode', 'Type', 'Category', 'Brand', 'Price', 'Wholesale', ...(c ? ['Cost'] : []), 'Stock', 'Unit', 'Expiry'],
+            list.map(p => [p.name, p.sku, p.barcode, TYPE_LABEL[p.type], p.category, p.brand, p.retailPrice / 100, p.wholesalePrice ? p.wholesalePrice / 100 : '', ...(c ? [p.cost / 100] : []), p.type === 'SERVICE' ? '' : p.stock, p.baseUnit, p.expiryDate ? fmt.ymd(p.expiryDate) : ''])); });
         await load();
     },
 });
@@ -60,7 +61,7 @@ HP.inventory = { productDrawer: (id, onDone, prefill) => productDrawer(id, onDon
 
 function productUiSettings() {
     const p = uiPrefs();
-    const rows = [['variant', 'Variant Matrix', 'Color / Size options for apparel & shoes'], ['serial', 'IMEI / Serial', 'Serialized inventory tracking'], ['wholesale', 'Wholesale Pricing', 'B2B price field alongside retail'], ['expiry', 'Expiry Dates', 'Pharmacy / grocery expiry tracking'], ['units', 'Unit Conversion', 'Box → Pcs, Kg → Gram conversions']];
+    const rows = [['variant', 'Variant Matrix', 'Color / Size / Flavour options (apparel, shoes, ice cream, juice …)'], ['serial', 'IMEI / Serial', 'Serialized inventory tracking'], ['wholesale', 'Wholesale Pricing', 'B2B price field alongside retail'], ['expiry', 'Expiry Dates', 'Pharmacy / grocery expiry tracking'], ['units', 'Unit Conversion', 'Box → Pcs, Kg → Gram conversions']];
     const d = ui.drawer({
         title: 'Product UI Settings', subtitle: 'Tailor the product form to your business type. Settings are saved locally per device.',
         body: html`<div class="grid grid-cols-12 gap-3">${rows.map(([k, l, h]) => ui.field({ name: k, label: l, help: h, type: 'switch', value: p[k] }))}</div>`,
@@ -72,17 +73,21 @@ function productUiSettings() {
 
 async function productDrawer(id, onDone, prefill) {
     const prefs = uiPrefs();
-    let cats, brands, units, colors, sizes, prod;
-    try { [cats, brands, units, colors, sizes, prod] = await Promise.all([master('categories'), master('brands'), master('units'), master('colors'), master('sizes'), id ? api.get('/api/inventory/products/' + id) : null]); }
+    let cats, brands, units, colors, sizes, flavors, prod;
+    try { [cats, brands, units, colors, sizes, flavors, prod] = await Promise.all([master('categories'), master('brands'), master('units'), master('colors'), master('sizes'), master('flavors'), id ? api.get('/api/inventory/products/' + id) : null]); }
     catch (err) { return ui.fail(err); }
-    const p = prod || { type: 'STANDARD', active: true, reorderLevel: 10, taxRate: 0, altUnits: [], variants: [], ...(prefill || {}) };
+    // a new product has no low-stock alert until one is typed (no automatic quantity)
+    const p = prod || { type: 'STANDARD', active: true, stockAlert: null, stockAlertOn: true, taxRate: 0, altUnits: [], variants: [], ...(prefill || {}) };
     const isChild = !!(p && p.parentId);
     let type = p.type;
     let alt = (p.altUnits || []).map(u => ({ unitId: u.unitId, factor: u.factor, price: u.price }));
     const pickedColors = new Set((p.variants || []).map(v => v.colorId).filter(Boolean));
     const pickedSizes = new Set((p.variants || []).map(v => v.sizeId).filter(Boolean));
+    const pickedFlavors = new Set((p.variants || []).map(v => v.flavorId).filter(Boolean));
+    const lists = { colors, sizes, flavors }, picks = { colors: pickedColors, sizes: pickedSizes, flavors: pickedFlavors };
+    const withCost = seeCost();
     let image = p.imageUrl || '';
-    const typeCards = [['STANDARD', 'Standard', 'Normal inventory item'], ['VARIANT', 'Variant', 'Color / Size matrix'], ['SERIAL', 'Serialized / IMEI', 'Unique serial per unit'], ['SERVICE', 'Service', 'Intangible — no stock tracking']]
+    const typeCards = [['STANDARD', 'Standard', 'Normal inventory item'], ['VARIANT', 'Variant', 'Color / Size / Flavour'], ['SERIAL', 'Serialized / IMEI', 'Unique serial per unit'], ['SERVICE', 'Service', 'Intangible — no stock tracking']]
         .filter(([v]) => v === type || (v !== 'VARIANT' || prefs.variant) && (v !== 'SERIAL' || prefs.serial));
     const unitOpts = [['', '— none —'], ...units.map(u => [u.id, `${u.name} (${u.shortCode})${u.isBase ? '' : ''}`])];
 
@@ -112,7 +117,7 @@ async function productDrawer(id, onDone, prefill) {
     const pricing = () => html`<div class="grid grid-cols-12 gap-4">
         ${ui.field({ label: 'Retail Price', name: 'retailPrice', money: true, value: p.retailPrice || 0, third: true })}
         ${prefs.wholesale ? ui.field({ label: 'Wholesale Price', name: 'wholesalePrice', money: true, value: p.wholesalePrice || 0, third: true, help: 'This price applies when Wholesale Mode is active at the POS.' }) : ''}
-        ${ui.field({ label: 'Cost', name: 'cost', money: true, value: p.cost || 0, third: true })}
+        ${withCost ? ui.field({ label: 'Cost', name: 'cost', money: true, value: p.cost || 0, third: true }) : ''}
         ${ui.field({ label: 'Tax %', name: 'taxRate', type: 'number', value: p.taxRate || 0, third: true, help: '0 = the POS default tax' })}
         ${ui.field({ label: 'Sold by amount (weighed / loose)', name: 'weighed', type: 'checkbox', value: p.weighed, help: 'POS asks for an amount or quantity' })}
         ${prefs.units ? html`<div class="col-span-12 rounded-xl border border-indigo-100 bg-accent-soft/50 p-4 dark:border-indigo-950">
@@ -122,26 +127,42 @@ async function productDrawer(id, onDone, prefill) {
           <div data-alt-box>${altRows()}</div><p class="help">Example: base unit Carton, alternate unit Dozen with 30 → 1 Ctn = 30 Dzn.</p></div>` : ''}
       </div>`;
 
+    // every mix of the colours × sizes × flavours ticked (a dimension with nothing ticked is left out); each variant row has
+    // its own SKU, barcode, cost, retail and wholesale price and stock. An empty price = the product's price (new variant).
+    const nameOf = (kind, vid) => (vid && (lists[kind].find(x => x.id === vid) || {}).name) || '';
+    const VAR_FIELDS = ['[data-v-sku]', '[data-v-bar]', '[data-v-cost]', '[data-v-price]', '[data-v-whole]', '[data-v-open]'];
+    const keyOf = v => `${v.colorId || ''}|${v.sizeId || ''}|${v.flavorId || ''}`;
     const variantMatrix = () => {
         if (type !== 'VARIANT') return '';
         const combos = [];
-        const cs = [...pickedColors].length ? [...pickedColors] : [null], ss = [...pickedSizes].length ? [...pickedSizes] : [null];
-        for (const c of cs) for (const s of ss) if (c || s) combos.push({ colorId: c, sizeId: s });
+        const dim = set => ([...set].length ? [...set] : [null]);
+        for (const c of dim(pickedColors)) for (const z of dim(pickedSizes)) for (const fl of dim(pickedFlavors)) if (c || z || fl) combos.push({ colorId: c, sizeId: z, flavorId: fl });
         const existing = p.variants || [];
-        const label = v => [v.colorId && (colors.find(c => c.id === v.colorId) || {}).name, v.sizeId && (sizes.find(s => s.id === v.sizeId) || {}).name].filter(Boolean).join(' / ');
-        return html`<div class="mt-4"><div class="eyebrow mb-2">VARIANTS (${combos.length})</div>${combos.length ? html`<div class="overflow-x-auto rounded-xl border border-line"><table class="tbl"><thead><tr><th>Variant</th><th>SKU</th><th>Barcode</th><th class="!text-right">Price</th><th class="!text-right">${id ? 'Stock' : 'Opening'}</th></tr></thead><tbody>
-          ${combos.map(v => { const e = existing.find(x => x.colorId === v.colorId && x.sizeId === v.sizeId) || {}; return html`<tr data-var data-color="${v.colorId || ''}" data-size="${v.sizeId || ''}" data-id="${e.id || ''}">
-            <td class="whitespace-nowrap font-medium">${label(v)}</td><td><input class="input h-8 w-28" data-v-sku value="${e.sku || ''}"></td><td><input class="input h-8 w-36 font-mono" data-v-bar value="${e.barcode || ''}"></td>
-            <td class="num"><input class="input h-8 w-24 text-right" type="number" step="0.01" min="0" data-v-price value="${e.retailPrice ? fmt.rupees(e.retailPrice) : ''}" placeholder="same"></td>
-            <td class="num">${e.id ? fmt.qty(e.stock) : html`<input class="input h-8 w-20 text-right" type="number" step="any" min="0" data-v-open placeholder="0">`}</td></tr>`; })}</tbody></table></div>` : html`<p class="text-sm text-muted">Pick colours and/or sizes above.</p>`}</div>`;
+        const label = v => [nameOf('colors', v.colorId), nameOf('sizes', v.sizeId), nameOf('flavors', v.flavorId)].filter(Boolean).join(' / ');
+        const money = (e, k, data, ph) => html`<input class="input h-8 w-[4.75rem] px-2 text-right tabular-nums" type="number" step="0.01" min="0" ${raw(data)} value="${e[k] ? fmt.rupees(e[k]) : ''}" placeholder="${ph}">`;
+        const whole = prefs.wholesale;
+        return html`<div class="mt-4"><div class="mb-2 flex flex-wrap items-baseline justify-between gap-2"><div class="eyebrow">VARIANTS (${combos.length})</div><div class="text-xs text-muted">${t('Each variant has its own prices and stock. Empty price = the product\'s price.')}</div></div>${combos.length ? html`<div class="overflow-x-auto thin-scroll rounded-xl border border-line"><table class="tbl [&_td]:!px-2 [&_th]:!px-2"><thead><tr><th>${t('Variant')}</th><th>SKU / ${t('Barcode')}</th>${withCost ? html`<th class="!text-right">${t('Cost')}</th>` : ''}<th class="!text-right">${t('Retail')}</th>${whole ? html`<th class="!text-right">${t('Wholesale')}</th>` : ''}<th class="!text-right">${id ? t('Stock') : t('Opening')}</th></tr></thead><tbody>
+          ${combos.map(v => { const e = existing.find(x => keyOf(x) === keyOf(v)) || {}; return html`<tr data-var data-color="${v.colorId || ''}" data-size="${v.sizeId || ''}" data-flavor="${v.flavorId || ''}" data-id="${e.id || ''}">
+            <td class="font-medium">${label(v)}${e.id && !e.active ? html` <span class="text-xs text-muted">(${t('inactive')})</span>` : ''}</td><td><input class="input h-8 w-32 px-2" data-v-sku value="${e.sku || ''}" placeholder="SKU" aria-label="SKU"><input class="input mt-1 h-8 w-32 px-2 font-mono text-xs" data-v-bar value="${e.barcode || ''}" placeholder="${t('Barcode')}" aria-label="${t('Barcode')}"></td>
+            ${withCost ? html`<td class="num">${money(e, 'cost', 'data-v-cost', t('same'))}</td>` : ''}<td class="num">${money(e, 'retailPrice', 'data-v-price', t('same'))}</td>${whole ? html`<td class="num">${money(e, 'wholesalePrice', 'data-v-whole', '—')}</td>` : ''}
+            <td class="num">${e.id ? fmt.qty(e.stock) : html`<input class="input h-8 w-16 px-2 text-right" type="number" step="any" min="0" data-v-open placeholder="0">`}</td></tr>`; })}</tbody></table></div>` : html`<p class="text-sm text-muted">${t('Pick colours, sizes and/or flavours above.')}</p>`}</div>`;
     };
-    const pickList = (title, items, picked, kind) => html`<div class="rounded-xl border border-line p-3"><div class="mb-2 font-medium text-sm">${title}</div>
-        <input class="input h-8 mb-2" placeholder="Search ${kind}…" data-pick-search="${kind}"><div class="max-h-44 overflow-y-auto thin-scroll space-y-1" data-pick-list="${kind}">
-        ${items.map(it => html`<label class="flex items-center gap-2 rounded px-1 py-1 text-sm hover:bg-surface-2" data-pick-row="${it.name.toLowerCase()}"><input type="checkbox" class="check" data-pick="${kind}" value="${it.id}" ${picked.has(it.id) ? raw('checked') : ''}>${kind === 'colors' ? html`<span class="h-3 w-3 rounded-full border border-line" style="background:${it.hex}"></span>` : ''}${it.name}</label>`)}</div></div>`;
-    const inventory = () => type === 'SERVICE' ? html`<p class="text-sm text-muted">A service has no stock.</p>` : type === 'VARIANT' ? html`<div class="font-semibold mb-3">Variant Options</div><div class="grid grid-cols-2 gap-3">${pickList('Colors', colors, pickedColors, 'colors')}${pickList('Sizes', sizes, pickedSizes, 'sizes')}</div><div data-matrix>${variantMatrix()}</div>`
+    const PICK_TITLE = { colors: 'Colors', sizes: 'Sizes', flavors: 'Flavours' };
+    const pickList = kind => { const items = lists[kind], picked = picks[kind]; return html`<div class="rounded-xl border border-line p-3"><div class="mb-2 font-medium text-sm">${t(PICK_TITLE[kind])}${picked.size ? html` <span class="text-xs text-muted">(${picked.size})</span>` : ''}</div>
+        <input class="input h-8 mb-2" placeholder="${t('Search')}…" data-pick-search="${kind}"><div class="max-h-44 overflow-y-auto thin-scroll space-y-1" data-pick-list="${kind}">
+        ${items.map(it => html`<label class="flex items-center gap-2 rounded px-1 py-1 text-sm hover:bg-surface-2" data-pick-row="${it.name.toLowerCase()}"><input type="checkbox" class="check" data-pick="${kind}" value="${it.id}" ${picked.has(it.id) ? raw('checked') : ''}>${kind === 'colors' ? html`<span class="h-3 w-3 rounded-full border border-line" style="background:${it.hex}"></span>` : ''}${it.name}</label>`)}
+        ${items.length ? '' : html`<p class="px-1 text-xs text-muted">${t('None yet: add one below.')}</p>`}</div>
+        ${has('inventory.add') ? html`<div class="mt-2 flex gap-1"><input class="input h-8 flex-1" maxlength="40" placeholder="${t(kind === 'flavors' ? 'New flavour, e.g. Mango' : kind === 'sizes' ? 'New size' : 'New colour')}" data-quick-name="${kind}"><button type="button" class="btn btn-sm btn-outline" data-quick-add="${kind}" title="${t('Add')}">${icon('plus')}</button></div>` : ''}</div>`; };
+    // low-stock alert: no quantity until the user types one; the switch turns it off without losing the quantity
+    const alertFields = (note = '') => html`<div class="col-span-12 rounded-xl border border-line p-3"><div class="flex flex-wrap items-end gap-3">
+          <div class="min-w-[10rem] flex-1"><label class="label">${t('Low stock alert quantity')}</label><input class="input" type="number" step="any" min="0" name="stockAlert" value="${p.stockAlert === null || p.stockAlert === undefined ? '' : p.stockAlert}" placeholder="${t('Not set (no alert)')}"></div>
+          <label class="flex h-10 items-center gap-2 text-sm"><input type="checkbox" class="check" name="stockAlertOn" ${p.stockAlertOn === false ? '' : raw('checked')}>${t('Alert on')}</label></div>
+          <p class="help">${note || t('An alert shows when the stock is at or below this quantity, and Out of Stock at zero. Empty = no alert for this product.')}</p></div>`;
+    const inventory = () => type === 'SERVICE' ? html`<p class="text-sm text-muted">A service has no stock.</p>` : type === 'VARIANT' ? html`<div class="font-semibold mb-3">${t('Variant Options')}</div><div class="grid gap-3 sm:grid-cols-3">${pickList('colors')}${pickList('sizes')}${pickList('flavors')}</div><div data-matrix>${variantMatrix()}</div>
+          <div class="mt-4 grid grid-cols-12 gap-4">${alertFields(t('For every variant of this product (change one variant alone under Stock & Price → Low Stock Alert).'))}</div>`
         : html`<div class="grid grid-cols-12 gap-4">
             ${id ? html`<div class="col-span-12 rounded-lg bg-surface-2 px-3 py-2 text-sm">Current stock: <b>${fmt.qty(p.stock)}</b> ${p.baseUnit || ''} · change it with <b>Stock</b> on the list (an adjustment is recorded).</div>` : ui.field({ label: 'Opening Stock', name: 'openingStock', type: 'number', value: '', half: true })}
-            ${ui.field({ label: 'Reorder Level', name: 'reorderLevel', type: 'number', value: p.reorderLevel ?? 10, half: true })}
+            ${alertFields()}
             ${prefs.expiry ? ui.field({ label: 'Expiry Date', name: 'expiryDate', type: 'date', value: p.expiryDate ? fmt.ymd(p.expiryDate) : '' }) : ''}
           </div>`;
     const advanced = () => type === 'SERIAL' ? html`<div class="grid grid-cols-12 gap-4">
@@ -181,23 +202,20 @@ async function productDrawer(id, onDone, prefill) {
                 if (e.target.closest('[data-img-clear]')) { keepGeneral(form); image = ''; rerender(form, 'general'); return; }
                 if (e.target.closest('[data-alt-add]')) { syncAlt(form); alt.push({ unitId: '', factor: '', price: null }); form.querySelector('[data-alt-box]').innerHTML = String(altRows()); return; }
                 const ad = e.target.closest('[data-alt-del]');
-                if (ad) { syncAlt(form); alt.splice(+ad.dataset.altDel, 1); form.querySelector('[data-alt-box]').innerHTML = String(altRows()); }
+                if (ad) { syncAlt(form); alt.splice(+ad.dataset.altDel, 1); form.querySelector('[data-alt-box]').innerHTML = String(altRows()); return; }
+                const qa = e.target.closest('[data-quick-add]');
+                if (qa) quickAdd(form, qa.dataset.quickAdd);
             });
+            // Enter in "New flavour" adds it (instead of saving the whole product)
+            form.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('[data-quick-name]')) { e.preventDefault(); quickAdd(form, e.target.dataset.quickName); } });
             form.addEventListener('change', async e => {
                 if (e.target.matches('[data-img-file]')) {
                     try { image = await ui.readImage(e.target.files[0], 320, 40 * 1024, { jpeg: true }); form.querySelector('[data-img-prev]').innerHTML = `<img src="${image}" class="h-full w-full object-cover" alt="">`; } catch (err) { ui.fail(err); }
                 }
                 if (e.target.matches('[data-pick]')) {
-                    const set = e.target.dataset.pick === 'colors' ? pickedColors : pickedSizes;
+                    const set = picks[e.target.dataset.pick];
                     e.target.checked ? set.add(e.target.value) : set.delete(e.target.value);
-                    // keep the SKU / barcode / price / opening stock already typed in the variant rows
-                    const typed = {};
-                    ui.$$('[data-var]', form).forEach(r => { typed[`${r.dataset.color}|${r.dataset.size}`] = ['[data-v-sku]', '[data-v-bar]', '[data-v-price]', '[data-v-open]'].map(sel => (r.querySelector(sel) || {}).value); });
-                    form.querySelector('[data-matrix]').innerHTML = String(variantMatrix());
-                    ui.$$('[data-var]', form).forEach(r => {
-                        const was = typed[`${r.dataset.color}|${r.dataset.size}`];
-                        if (was) ['[data-v-sku]', '[data-v-bar]', '[data-v-price]', '[data-v-open]'].forEach((sel, i) => { const inp = r.querySelector(sel); if (inp && was[i] !== undefined) inp.value = was[i]; });
-                    });
+                    redrawMatrix(form);
                 }
             });
             form.addEventListener('input', e => {
@@ -212,14 +230,21 @@ async function productDrawer(id, onDone, prefill) {
             if (!prefs.wholesale) body.wholesalePrice = p.wholesalePrice || null;
             if (!prefs.units) body.baseUnitId = p.baseUnitId || '';
             if (body.expiryDate === undefined) body.expiryDate = p.expiryDate ? fmt.ymd(p.expiryDate) : '';
-            if (body.reorderLevel === undefined && p.reorderLevel !== undefined) body.reorderLevel = p.reorderLevel;
+            if (!withCost) delete body.cost; // the server keeps the cost of a user who cannot see it
+            delete body.reorderLevel;
+            // low-stock alert: empty = not set
+            if (type === 'SERVICE') { delete body.stockAlert; delete body.stockAlertOn; }
+            else { const a = form.querySelector('[name=stockAlert]'), on = form.querySelector('[name=stockAlertOn]'); if (a) body.stockAlert = a.value === '' ? null : Number(a.value); if (on) body.stockAlertOn = on.checked; }
+            if (body.stockAlert !== undefined && body.stockAlert !== null && !(body.stockAlert >= 0)) throw new Error(t('The low stock alert quantity must be a number (or empty).'));
             if (type === 'VARIANT') {
+                const money = (r, sel) => { const i = r.querySelector(sel); return !i || i.value === '' ? '' : fmt.toPaisa(i.value); };
                 body.variants = ui.$$('[data-var]', form).map(r => ({
-                    id: r.dataset.id || null, colorId: r.dataset.color || null, sizeId: r.dataset.size || null,
+                    id: r.dataset.id || null, colorId: r.dataset.color || null, sizeId: r.dataset.size || null, flavorId: r.dataset.flavor || null,
                     sku: r.querySelector('[data-v-sku]').value.trim(), barcode: r.querySelector('[data-v-bar]').value.trim(),
-                    retailPrice: r.querySelector('[data-v-price]').value === '' ? '' : fmt.toPaisa(r.querySelector('[data-v-price]').value),
+                    retailPrice: money(r, '[data-v-price]'), wholesalePrice: money(r, '[data-v-whole]'), ...(withCost ? { cost: money(r, '[data-v-cost]') } : {}),
                     openingStock: r.querySelector('[data-v-open]') ? r.querySelector('[data-v-open]').value : 0,
                 }));
+                if (!body.variants.length) throw new Error(t('Pick at least one colour, size or flavour.'));
             }
             if (id) await api.put('/api/inventory/products/' + id, body); else await api.post('/api/inventory/products', body);
             d.close(); ui.toast(id ? 'Product saved' : 'Product added'); onDone();
@@ -229,6 +254,42 @@ async function productDrawer(id, onDone, prefill) {
     function keepGeneral(form) {
         const typed = ui.readForm(form.querySelector('[data-pane="general"]'));
         Object.assign(p, typed, { categoryId: typed.categoryId || null, brandId: typed.brandId || null });
+    }
+    // the variant table again (after ticking a colour / size / flavour), keeping what was typed in its rows
+    function redrawMatrix(form) {
+        const typed = {};
+        ui.$$('[data-var]', form).forEach(r => { typed[`${r.dataset.color}|${r.dataset.size}|${r.dataset.flavor}`] = VAR_FIELDS.map(sel => (r.querySelector(sel) || {}).value); });
+        form.querySelector('[data-matrix]').innerHTML = String(variantMatrix());
+        ui.$$('[data-var]', form).forEach(r => {
+            const was = typed[`${r.dataset.color}|${r.dataset.size}|${r.dataset.flavor}`];
+            if (was) VAR_FIELDS.forEach((sel, i) => { const inp = r.querySelector(sel); if (inp && was[i] !== undefined) inp.value = was[i]; });
+        });
+    }
+    // add a flavour (or size / colour) without leaving the product: it is saved to the list and ticked
+    async function quickAdd(form, kind) {
+        const box = form.querySelector(`[data-quick-name="${kind}"]`);
+        const name = box ? box.value.trim() : '';
+        if (!name) { if (box) box.focus(); return; }
+        const same = lists[kind].find(x => x.name.toLowerCase() === name.toLowerCase());
+        try {
+            const row = same || await api.post('/api/inventory/master/' + kind, { name });
+            if (!same) lists[kind].push(row);
+            picks[kind].add(row.id);
+            const pane = form.querySelector('[data-pane="inventory"]');
+            // re-draw the pick lists, keep the variant rows typed so far
+            const typed = {};
+            ui.$$('[data-var]', form).forEach(r => { typed[`${r.dataset.color}|${r.dataset.size}|${r.dataset.flavor}`] = VAR_FIELDS.map(sel => (r.querySelector(sel) || {}).value); });
+            const alertBox = pane.querySelector('[name=stockAlert]'), alertOn = pane.querySelector('[name=stockAlertOn]');
+            const keepAlert = alertBox ? [alertBox.value, alertOn.checked] : null;
+            pane.innerHTML = String(inventory());
+            if (keepAlert) { pane.querySelector('[name=stockAlert]').value = keepAlert[0]; pane.querySelector('[name=stockAlertOn]').checked = keepAlert[1]; }
+            ui.$$('[data-var]', form).forEach(r => {
+                const was = typed[`${r.dataset.color}|${r.dataset.size}|${r.dataset.flavor}`];
+                if (was) VAR_FIELDS.forEach((sel, i) => { const inp = r.querySelector(sel); if (inp && was[i] !== undefined) inp.value = was[i]; });
+            });
+            const again = form.querySelector(`[data-quick-name="${kind}"]`); if (again) again.focus();
+            ui.toast(`${row.name} ${t('added')}`);
+        } catch (err) { ui.fail(err); }
     }
     function syncAlt(form) {
         alt = ui.$$('[data-alt]', form).map(r => ({ unitId: r.querySelector('[data-alt-unit]').value, factor: r.querySelector('[data-alt-factor]').value, price: r.querySelector('[data-alt-price]').value === '' ? null : fmt.toPaisa(r.querySelector('[data-alt-price]').value) }));
@@ -337,6 +398,12 @@ masterPage('/inventory/colors', 'colors', {
     title: 'Colors', plural: 'colors', icon: 'droplet', subtitle: 'Standard color master data for variant products (apparel, footwear).', addTitle: 'New Color', editTitle: 'Edit Color',
     columns: () => [{ label: 'Name', render: r => html`<span class="inline-flex items-center gap-2"><span class="h-4 w-4 rounded-full border border-line" style="background:${r.hex}"></span>${r.name}</span>` }, { label: 'Hex', render: r => html`<span class="font-mono text-xs">${r.hex}</span>` }],
     fields: r => html`${ui.field({ label: 'Name', name: 'name', value: r.name || '', required: true, attr: { autofocus: true } })}${ui.field({ label: 'Hex (optional)', name: 'hex', value: r.hex || '', placeholder: '#EF4444' })}`,
+});
+masterPage('/inventory/flavors', 'flavors', {
+    title: 'Flavours', plural: 'flavours', icon: 'droplet', subtitle: 'Flavours for variant products — ice cream, juice, chocolates, beverages, bakery. Each flavour of a product has its own SKU, prices and stock.', addTitle: 'New Flavour', editTitle: 'Edit Flavour',
+    search: 'Search flavours...', addLabel: 'Add Flavour', emptyText: 'Add flavours like Chocolate, Vanilla, Strawberry, Mango, Banana, Mint, MIX FRUIT.',
+    columns: () => [{ label: 'Name', render: r => html`<span class="font-medium">${r.name}</span>` }, { label: 'Sort Order', render: r => r.sortOrder }],
+    fields: r => html`${ui.field({ label: 'Flavour name', name: 'name', value: r.name || '', required: true, placeholder: 'Chocolate, Vanilla, Mango, MIX FRUIT…', attr: { autofocus: true, maxlength: 40 } })}${ui.field({ label: 'Sort Order', name: 'sortOrder', type: 'number', value: r.sortOrder || 0, help: 'Lower numbers come first in the variant list.' })}`,
 });
 masterPage('/inventory/sizes', 'sizes', {
     title: 'Sizes', plural: 'sizes', icon: 'ruler', subtitle: 'Size master data for variant products — controls order in the variant matrix.', addTitle: 'New Size', editTitle: 'Edit Size',

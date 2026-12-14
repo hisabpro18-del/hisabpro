@@ -1,4 +1,5 @@
-// Inventory: categories, brands, units, colours, sizes, products (variants, units, serials), stock adjustments, the POS catalog.
+// Inventory: categories, brands, units, colours, sizes, flavours, products (variants, units, serials), stock adjustments,
+// SKU / barcode edits and low-stock alerts (Stock & Price Management), the POS catalog.
 const express = require('express');
 const { prisma, withTx, ci } = require('../db');
 const { HttpError, str, need, num, bool, oneOf, date } = require('../lib/http');
@@ -16,6 +17,9 @@ router.use(authenticate);
 const VIEW = can('inventory.add', 'inventory.edit', 'sales.create', 'purchases.manage', 'reports.view');
 const ADD = can('inventory.add');
 const EDIT = can('inventory.edit');
+// what goods cost (cost price, stock value, profit) is shown only to users with "View cost price & profit"
+const seeCost = req => Perms.has(req.user, 'cost.view');
+const noCost = v => { if (v) { delete v.cost; if (Array.isArray(v.variants)) v.variants.forEach(x => { if (x && typeof x === 'object') delete x.cost; }); } return v; };
 
 // ── master data (category, brand, unit, color, size) ──
 const MASTER = {
@@ -43,6 +47,12 @@ const MASTER = {
         model: 'size', label: 'Size', order: [{ sortOrder: 'asc' }, { name: 'asc' }],
         read: b => ({ name: need(b.name, 'Name', 20), sortOrder: Math.round(num(b.sortOrder, 'Sort order', { max: 100000 })) }),
         usedBy: (tenantId, id) => prisma.product.count({ where: { tenantId, sizeId: id, deletedAt: null } }),
+    },
+    // flavours of variant products (ice cream, juice, chocolates, bakery): Chocolate, Vanilla, Mango, MIX FRUIT …
+    flavors: {
+        model: 'flavor', label: 'Flavour', order: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        read: b => ({ name: need(b.name, 'Name', 40), sortOrder: Math.round(num(b.sortOrder, 'Sort order', { max: 100000 })) }),
+        usedBy: (tenantId, id) => prisma.product.count({ where: { tenantId, flavorId: id, deletedAt: null } }),
     },
 };
 const master = kind => { const m = MASTER[kind]; if (!m) throw new HttpError(404, 'Not found.'); return m; };
@@ -176,10 +186,24 @@ function readProduct(b) {
         cost: B(paisa(b.cost, 'Cost')),
         taxRate: num(b.taxRate, 'Tax %', { max: 100 }),
         baseUnitId: str(b.baseUnitId, 60) || null,
-        reorderLevel: type === 'SERVICE' ? 0 : num(b.reorderLevel === undefined ? 10 : b.reorderLevel, 'Reorder level', { max: 1e9 }),
+        ...readAlert(b, type),
         expiryDate: b.expiryDate ? date(b.expiryDate) : null,
         weighed: bool(b.weighed),
     };
+}
+
+// Low stock alert (manual, never an automatic quantity): stockAlert null = not set (no alert); stockAlertOn switches it
+// off without losing the quantity. Older apps send reorderLevel (their "Low stock level"): it sets the alert the same way.
+// Neither sent (an edit from a screen without the field) leaves the product's alert as it is. reorderLevel itself is
+// still written (the alert in force, 0 = none) for PCs that have not updated yet.
+function readAlert(b, type) {
+    if (type === 'SERVICE') return { stockAlert: null, stockAlertOn: true, reorderLevel: 0 };
+    const on = b.stockAlertOn === undefined ? undefined : bool(b.stockAlertOn);
+    const raw = b.stockAlert !== undefined ? b.stockAlert : b.reorderLevel;
+    if (raw === undefined) return on === undefined ? {} : { stockAlertOn: on };
+    const q = raw === '' || raw === null ? null : num(raw, 'Low stock alert quantity', { max: 1e9 });
+    const stockAlert = q === null || q <= 0 ? null : q;
+    return { stockAlert, ...(on === undefined ? {} : { stockAlertOn: on }), reorderLevel: stockAlert !== null && on !== false ? stockAlert : 0 };
 }
 
 // codes must lead to one product (case ignored)
@@ -192,15 +216,16 @@ async function assertCodesFree(tenantId, sku, barcode, exceptIds = []) {
 }
 
 async function namesMaps(tenantId) {
-    const [cats, brands, units, colors, sizes] = await Promise.all([
+    const [cats, brands, units, colors, sizes, flavors] = await Promise.all([
         prisma.category.findMany({ where: { tenantId }, select: { id: true, name: true } }),
         prisma.brand.findMany({ where: { tenantId }, select: { id: true, name: true } }),
         prisma.unit.findMany({ where: { tenantId }, select: { id: true, name: true, shortCode: true } }),
         prisma.color.findMany({ where: { tenantId }, select: { id: true, name: true, hex: true } }),
         prisma.size.findMany({ where: { tenantId }, select: { id: true, name: true, sortOrder: true } }),
+        prisma.flavor.findMany({ where: { tenantId }, select: { id: true, name: true, sortOrder: true } }),
     ]);
     const m = a => Object.fromEntries(a.map(x => [x.id, x]));
-    return { cats: m(cats), brands: m(brands), units: m(units), colors: m(colors), sizes: m(sizes) };
+    return { cats: m(cats), brands: m(brands), units: m(units), colors: m(colors), sizes: m(sizes), flavors: m(flavors) };
 }
 
 function productView(p, maps, levels) {
@@ -212,7 +237,8 @@ function productView(p, maps, levels) {
         retailPrice: N(p.retailPrice), wholesalePrice: p.wholesalePrice === null ? null : N(p.wholesalePrice), cost: N(p.cost), taxRate: p.taxRate,
         baseUnitId: p.baseUnitId, baseUnit: p.baseUnitId && maps.units[p.baseUnitId] ? maps.units[p.baseUnitId].shortCode : '',
         altUnits: alt.map(u => ({ ...u, name: maps.units[u.unitId] ? maps.units[u.unitId].shortCode : '?' })),
-        reorderLevel: p.reorderLevel, expiryDate: p.expiryDate, weighed: p.weighed, stock: levels ? levels[p.id] || 0 : undefined, updatedAt: p.updatedAt,
+        reorderLevel: p.reorderLevel, stockAlert: p.stockAlert, stockAlertOn: p.stockAlertOn, flavorId: p.flavorId,
+        flavor: p.flavorId && maps.flavors && maps.flavors[p.flavorId] ? maps.flavors[p.flavorId].name : '', expiryDate: p.expiryDate, weighed: p.weighed, stock: levels ? levels[p.id] || 0 : undefined, updatedAt: p.updatedAt,
     };
 }
 
@@ -230,7 +256,8 @@ router.get('/products', VIEW, async (req, res) => {
     const levels = await stock.levels(t, [...ids, ...children.map(c => c.id)]);
     for (const c of children) levels[c.parentId] = Calc.q3((levels[c.parentId] || 0) + (levels[c.id] || 0));
     const maps = await namesMaps(t);
-    res.json(list.map(p => ({ ...productView(p, maps, levels), variants: children.filter(c => c.parentId === p.id).length })));
+    const cost = seeCost(req);
+    res.json(list.map(p => { const v = { ...productView(p, maps, levels), variants: children.filter(c => c.parentId === p.id).length }; if (!cost) delete v.cost; return v; }));
 });
 
 router.get('/products/:id', VIEW, async (req, res) => {
@@ -241,7 +268,8 @@ router.get('/products/:id', VIEW, async (req, res) => {
     const variants = p.type === 'VARIANT' ? await prisma.product.findMany({ where: { tenantId: t, parentId: p.id, deletedAt: null }, orderBy: { name: 'asc' } }) : [];
     const levels = await stock.levels(t, [p.id, ...variants.map(v => v.id)]);
     const serials = p.type === 'SERIAL' ? await prisma.productSerial.findMany({ where: { tenantId: t, productId: p.id, deletedAt: null }, orderBy: { createdAt: 'asc' } }) : [];
-    res.json({ ...productView(p, maps, levels), variants: variants.map(v => productView(v, maps, levels)), serials: serials.map(s => ({ id: s.id, serial: s.serial, status: s.status })) });
+    const out = { ...productView(p, maps, levels), variants: variants.map(v => productView(v, maps, levels)), serials: serials.map(s => ({ id: s.id, serial: s.serial, status: s.status })) };
+    res.json(seeCost(req) ? out : noCost(out));
 });
 
 const serialLines = s => [...new Set(String(s || '').split(/[\n,]+/).map(x => x.trim()).filter(Boolean))].slice(0, 5000);
@@ -253,8 +281,9 @@ router.post('/products', ADD, async (req, res) => {
     data.altUnits = JSON.stringify(readAltUnits(b.altUnits, data.baseUnitId));
     const opening = data.type === 'SERVICE' || data.type === 'VARIANT' ? 0 : num(b.openingStock, 'Opening stock', { max: 1e9 });
     const serials = data.type === 'SERIAL' ? serialLines(b.serials) : [];
-    const variants = data.type === 'VARIANT' ? readVariants(b.variants) : [];
-    if (data.type === 'VARIANT' && !variants.length) throw new HttpError(400, 'Pick at least one colour or size for a variant product.');
+    const variants = data.type === 'VARIANT' ? readVariants(b.variants, seeCost(req)) : [];
+    if (data.type === 'VARIANT' && !variants.length) throw new HttpError(400, 'Pick at least one colour, size or flavour for a variant product.');
+    assertDistinctVariants(variants);
     await assertCodesFree(t, data.sku, data.barcode);
     for (const v of variants) await assertCodesFree(t, v.sku, v.barcode);
     await limits.assertRoom(t, 'products', data.type === 'VARIANT' ? variants.length : 1);
@@ -273,26 +302,40 @@ router.post('/products', ADD, async (req, res) => {
     res.json({ id: created.id });
 });
 
-function readVariants(list) {
+// Variants: any mix of colour, size and flavour. Each variant is its own product row with its own SKU, barcode, cost,
+// retail and wholesale price and stock: a price left empty takes the product's (new variant) or stays as it is (saved
+// variant), so changing one variant never changes another. Cost only from users who may see costs.
+function readVariants(list, withCost = true) {
     if (!Array.isArray(list)) return [];
     return list.slice(0, 300).map(v => ({
-        id: v.id ? String(v.id) : null, colorId: str(v.colorId, 60) || null, sizeId: str(v.sizeId, 60) || null,
+        id: v.id ? String(v.id) : null, colorId: str(v.colorId, 60) || null, sizeId: str(v.sizeId, 60) || null, flavorId: str(v.flavorId, 60) || null,
         sku: str(v.sku, 60), barcode: str(v.barcode, 60),
-        retailPrice: v.retailPrice === undefined || v.retailPrice === '' ? null : paisa(v.retailPrice, 'Variant price'),
-        wholesalePrice: v.wholesalePrice === undefined || v.wholesalePrice === '' || Number(v.wholesalePrice) === 0 ? null : paisa(v.wholesalePrice, 'Variant wholesale price'),
-        cost: v.cost === undefined || v.cost === '' ? null : paisa(v.cost, 'Variant cost'),
+        retailPrice: v.retailPrice === undefined || v.retailPrice === '' || v.retailPrice === null ? null : paisa(v.retailPrice, 'Variant price'),
+        wholesalePrice: v.wholesalePrice === undefined || v.wholesalePrice === '' || v.wholesalePrice === null || Number(v.wholesalePrice) === 0 ? null : paisa(v.wholesalePrice, 'Variant wholesale price'),
+        cost: !withCost || v.cost === undefined || v.cost === '' || v.cost === null ? null : paisa(v.cost, 'Variant cost'),
         openingStock: num(v.openingStock, 'Variant opening stock', { max: 1e9 }), active: v.active === undefined ? true : bool(v.active),
-    })).filter(v => v.colorId || v.sizeId);
+    })).filter(v => v.colorId || v.sizeId || v.flavorId);
 }
-const variantLabel = (v, maps) => [v.colorId && maps.colors[v.colorId] ? maps.colors[v.colorId].name : '', v.sizeId && maps.sizes[v.sizeId] ? maps.sizes[v.sizeId].name : ''].filter(Boolean).join(' / ');
+const comboKey = v => `${v.colorId || ''}|${v.sizeId || ''}|${v.flavorId || ''}`;
+function assertDistinctVariants(variants) {
+    const seen = new Set();
+    for (const v of variants) { const k = comboKey(v); if (seen.has(k)) throw new HttpError(400, 'The same colour / size / flavour is listed twice.'); seen.add(k); }
+    // two variants of the same product cannot share a SKU or barcode either
+    for (const f of ['sku', 'barcode']) {
+        const codes = variants.map(v => String(v[f] || '').toLowerCase()).filter(Boolean);
+        const dup = codes.find((c, i) => codes.indexOf(c) !== i);
+        if (dup) throw new HttpError(400, `${f === 'sku' ? 'SKU' : 'Barcode'} "${dup}" is given to two variants.`);
+    }
+}
+const variantLabel = (v, maps) => [v.colorId && maps.colors[v.colorId] ? maps.colors[v.colorId].name : '', v.sizeId && maps.sizes[v.sizeId] ? maps.sizes[v.sizeId].name : '', v.flavorId && maps.flavors[v.flavorId] ? maps.flavors[v.flavorId].name : ''].filter(Boolean).join(' / ');
 
 async function createVariant(tx, t, parent, data, v, maps, userId) {
     const label = variantLabel(v, maps);
     const child = await tx.product.create({ data: {
         tenantId: t, type: 'STANDARD', name: `${data.name} (${label})`, formula: data.formula, sku: v.sku, barcode: v.barcode, categoryId: data.categoryId, brandId: data.brandId,
-        parentId: parent.id, colorId: v.colorId, sizeId: v.sizeId, variantLabel: label, imageUrl: data.imageUrl, active: v.active,
+        parentId: parent.id, colorId: v.colorId, sizeId: v.sizeId, flavorId: v.flavorId, variantLabel: label, imageUrl: data.imageUrl, active: v.active,
         retailPrice: v.retailPrice === null ? data.retailPrice : B(v.retailPrice), wholesalePrice: v.wholesalePrice === null ? data.wholesalePrice : B(v.wholesalePrice),
-        cost: v.cost === null ? data.cost : B(v.cost), taxRate: data.taxRate, baseUnitId: data.baseUnitId, altUnits: data.altUnits, reorderLevel: data.reorderLevel, expiryDate: data.expiryDate, weighed: data.weighed,
+        cost: v.cost === null ? data.cost : B(v.cost), taxRate: data.taxRate, baseUnitId: data.baseUnitId, altUnits: data.altUnits, reorderLevel: data.reorderLevel, stockAlert: data.stockAlert, stockAlertOn: data.stockAlertOn, expiryDate: data.expiryDate, weighed: data.weighed,
     } });
     if (v.openingStock) await stock.move(tx, { tenantId: t, productId: child.id, qty: v.openingStock, type: 'OPENING', unitCost: N(child.cost), refNo: 'Opening stock', userId });
     return child;
@@ -307,21 +350,31 @@ router.put('/products/:id', EDIT, async (req, res) => {
     if (cur.type === 'VARIANT' && data.type !== 'VARIANT') throw new HttpError(400, 'A variant product cannot change type.');
     if (cur.type !== 'VARIANT' && data.type === 'VARIANT') throw new HttpError(400, 'Create a new product of type Variant instead.');
     data.altUnits = JSON.stringify(readAltUnits(b.altUnits, data.baseUnitId));
+    if (!seeCost(req)) delete data.cost; // a user who cannot see costs keeps the product's cost as it is
     await assertCodesFree(t, data.sku, data.barcode, [cur.id]);
-    const variants = cur.type === 'VARIANT' ? readVariants(b.variants) : [];
+    const variants = cur.type === 'VARIANT' ? readVariants(b.variants, seeCost(req)) : [];
+    assertDistinctVariants(variants);
     const existing = cur.type === 'VARIANT' ? await prisma.product.findMany({ where: { tenantId: t, parentId: cur.id, deletedAt: null } }) : [];
     for (const v of variants) await assertCodesFree(t, v.sku, v.barcode, [cur.id, ...existing.map(e => e.id)]);
+    // a "new" row for a colour / size / flavour that already has a variant is that variant (a form opened twice)
+    for (const v of variants) if (!v.id) { const e = existing.find(x => comboKey(x) === comboKey(v)); if (e) v.id = e.id; }
     const fresh = variants.filter(v => !v.id || !existing.some(e => e.id === v.id));
     if (fresh.length) await limits.assertRoom(t, 'products', fresh.length);
     const serials = cur.type === 'SERIAL' ? serialLines(b.serials) : [];
     const maps = await namesMaps(t);
+    const alertChanged = data.stockAlert !== undefined && data.stockAlert !== cur.stockAlert;
+    const onChanged = data.stockAlertOn !== undefined && data.stockAlertOn !== cur.stockAlertOn;
     await withTx(t, async tx => {
         await tx.product.update({ where: { id: cur.id }, data });
         await logRows(tx, priceLogs(cur, data, { tenantId: t, user: req.user, note: 'Product edited' }));
         if (cur.type === 'VARIANT') {
             for (const e of existing) {
                 const v = variants.find(x => x.id === e.id);
-                const shared = { name: `${data.name} (${e.variantLabel})`, formula: data.formula, categoryId: data.categoryId, brandId: data.brandId, taxRate: data.taxRate, baseUnitId: data.baseUnitId, altUnits: data.altUnits, reorderLevel: data.reorderLevel, expiryDate: data.expiryDate, weighed: data.weighed, imageUrl: e.imageUrl || data.imageUrl };
+                const shared = { name: `${data.name} (${e.variantLabel})`, formula: data.formula, categoryId: data.categoryId, brandId: data.brandId, taxRate: data.taxRate, baseUnitId: data.baseUnitId, altUnits: data.altUnits, expiryDate: data.expiryDate, weighed: data.weighed, imageUrl: e.imageUrl || data.imageUrl };
+                // the product's low-stock alert reaches every variant only when it was changed on the product: an alert
+                // set for one variant (Low Stock Alert screen) is not overwritten by saving the product
+                if (alertChanged) Object.assign(shared, { stockAlert: data.stockAlert, reorderLevel: data.reorderLevel });
+                if (onChanged) shared.stockAlertOn = data.stockAlertOn;
                 if (v) Object.assign(shared, { sku: v.sku, barcode: v.barcode, active: v.active, ...(v.retailPrice !== null ? { retailPrice: B(v.retailPrice) } : {}), ...(v.wholesalePrice !== null ? { wholesalePrice: B(v.wholesalePrice) } : {}), ...(v.cost !== null ? { cost: B(v.cost) } : {}) });
                 await tx.product.update({ where: { id: e.id }, data: shared });
             }
@@ -378,7 +431,8 @@ router.post('/products/:id/adjust', EDIT, async (req, res) => {
 router.get('/products/:id/movements', VIEW, async (req, res) => {
     const t = req.user.tenantId;
     const rows = await prisma.stockMovement.findMany({ where: { tenantId: t, productId: req.params.id, deletedAt: null }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }], take: 500 });
-    res.json(rows.map(r => ({ id: r.id, date: r.date, type: r.type, qty: r.qty, refNo: r.refNo, note: r.note, unitCost: N(r.unitCost) })));
+    const cost = seeCost(req);
+    res.json(rows.map(r => ({ id: r.id, date: r.date, type: r.type, qty: r.qty, refNo: r.refNo, note: r.note, ...(cost ? { unitCost: N(r.unitCost) } : {}) })));
 });
 
 // CSV import: rows [{ name, sku, category, price (paisa), stock }]; categories are created by name when missing
@@ -467,7 +521,8 @@ router.post('/products/import', ADD, async (req, res) => {
 // ── Stock & Price Management and the Product Cost Price List ──
 // One page to change the retail / wholesale / cost price and the stock of one product, of the ticked ones or of all of them,
 // without opening products one by one. Every change is kept in StockPriceLog (before → after, who, why).
-const COSTS = can('inventory.add', 'inventory.edit', 'purchases.manage', 'reports.view'); // who may see what goods cost
+// who may open Stock & Price Management (cost prices in it only with cost.view; the Product Cost Price List needs cost.view)
+const COSTS = can('inventory.add', 'inventory.edit', 'purchases.manage', 'reports.view');
 const STOCK_REASONS = { OPENING: 'Opening stock', PURCHASE: 'Purchase stock', RETURN: 'Customer return', DAMAGED: 'Damaged stock', ADJUSTMENT: 'Manual adjustment' };
 const PRICE_FIELDS = [['retailPrice', 'RETAIL'], ['wholesalePrice', 'WHOLESALE'], ['cost', 'COST']];
 const by = user => ({ userId: user.id, userName: user.name || user.email || '' });
@@ -488,6 +543,7 @@ const logRows = (tx, rows) => (rows.length ? tx.stockPriceLog.createMany({ data:
 
 router.get('/stock-price', COSTS, async (req, res) => {
     const t = req.user.tenantId;
+    const cost = seeCost(req);
     const [list, maps, levels, counter, vendors] = await Promise.all([
         prisma.product.findMany({ where: { tenantId: t, deletedAt: null, type: { not: 'VARIANT' } }, orderBy: { name: 'asc' } }),
         namesMaps(t),
@@ -497,18 +553,22 @@ router.get('/stock-price', COSTS, async (req, res) => {
     ]);
     res.json({
         products: list.map(p => ({
-            id: p.id, name: p.name, type: p.type, sku: p.sku, barcode: p.barcode, active: p.active, parentId: p.parentId,
+            id: p.id, name: p.name, type: p.type, sku: p.sku, barcode: p.barcode, active: p.active, parentId: p.parentId, variantLabel: p.variantLabel,
+            flavor: p.flavorId && maps.flavors[p.flavorId] ? maps.flavors[p.flavorId].name : '',
+            // low-stock alert: the quantity the user set (null = not set) and whether it is on
+            stockAlert: p.type === 'SERVICE' ? null : p.stockAlert, stockAlertOn: p.stockAlertOn !== false,
             categoryId: p.categoryId, category: p.categoryId && maps.cats[p.categoryId] ? maps.cats[p.categoryId].name : '',
             brandId: p.brandId, brand: p.brandId && maps.brands[p.brandId] ? maps.brands[p.brandId].name : '',
             baseUnit: p.baseUnitId && maps.units[p.baseUnitId] ? maps.units[p.baseUnitId].shortCode : '',
             baseUnitId: p.baseUnitId, altUnits: parseUnits(p.altUnits),
             stock: p.type === 'SERVICE' ? null : levels[p.id] || 0,
             elsewhere: p.type === 'SERVICE' ? 0 : Calc.q3((levels[p.id] || 0) - (counter[p.id] || 0)), // part of the stock kept in godowns / addas
-            retailPrice: N(p.retailPrice), wholesalePrice: p.wholesalePrice === null ? null : N(p.wholesalePrice), cost: N(p.cost), updatedAt: p.updatedAt,
+            retailPrice: N(p.retailPrice), wholesalePrice: p.wholesalePrice === null ? null : N(p.wholesalePrice), ...(cost ? { cost: N(p.cost) } : {}), updatedAt: p.updatedAt,
         })),
         vendors,
         units: Object.values(maps.units).sort((a, b) => a.name.localeCompare(b.name)).map(u => ({ id: u.id, name: u.name, shortCode: u.shortCode })),
         canEdit: Perms.has(req.user, 'inventory.edit'),
+        canSeeCost: cost,
     });
 });
 
@@ -534,6 +594,7 @@ router.post('/stock-price/save', EDIT, async (req, res) => {
     const reason = oneOf(String(b.reason || 'ADJUSTMENT').toUpperCase(), Object.keys(STOCK_REASONS), 'Reason');
     const note = str(b.note, 200);
     const batchId = b.batchId && /^[0-9a-f-]{36}$/i.test(String(b.batchId)) ? String(b.batchId).toLowerCase() : require('crypto').randomUUID();
+    if (!seeCost(req) && list.some(c => c.cost !== undefined)) throw new HttpError(403, 'Changing cost prices needs the "View cost price & profit" permission.');
     const changes = list.map((c, i) => {
         const o = { productId: String(c.productId) };
         if (c.retailPrice !== undefined) o.retailPrice = paisa(c.retailPrice, `Row ${i + 1} retail price`);
@@ -612,12 +673,109 @@ router.post('/stock-price/save', EDIT, async (req, res) => {
     res.json({ updated: result.updated, batchId });
 });
 
+// ── Edit SKU / Barcode and Bulk SKU Edit (Stock & Price Management) ──
+// changes: [{ productId, sku?, barcode? }] — only the codes change: never the stock, prices, cost or history. Every
+// SKU and barcode must lead to one product (case ignored), inside the list and against every other product. Up to 1000
+// products at a time. Each change is in the audit log with the old and the new code.
+router.post('/stock-price/codes', EDIT, async (req, res) => {
+    const t = req.user.tenantId;
+    const list = Array.isArray(req.body?.changes) ? req.body.changes.filter(c => c && typeof c === 'object' && c.productId) : [];
+    if (!list.length) throw new HttpError(400, 'Nothing to save.');
+    if (list.length > 1000) throw new HttpError(400, 'Save at most 1000 products at a time.');
+    const all = await prisma.product.findMany({ where: { tenantId: t, deletedAt: null }, select: { id: true, name: true, sku: true, barcode: true, type: true } });
+    const byId = new Map(all.map(p => [p.id, p]));
+    const next = new Map(all.map(p => [p.id, { sku: p.sku || '', barcode: p.barcode || '' }]));
+    const changed = [];
+    const seenIds = new Set();
+    list.forEach((c, i) => {
+        const id = String(c.productId);
+        const p = byId.get(id);
+        if (!p) throw new HttpError(400, 'A product in the list no longer exists. Reload the page and try again.');
+        if (seenIds.has(id)) throw new HttpError(400, `"${p.name}" is in the list twice.`);
+        seenIds.add(id);
+        if (p.type === 'VARIANT') throw new HttpError(400, `"${p.name}": each colour / size / flavour has its own SKU; change those.`);
+        const n = next.get(id);
+        if (c.sku !== undefined) { const v = str(c.sku, 60); if (/[\r\n\t]/.test(String(c.sku))) throw new HttpError(400, `Row ${i + 1}: a SKU is one line.`); n.sku = v; }
+        if (c.barcode !== undefined) { const v = str(c.barcode, 60); if (/\s/.test(v)) throw new HttpError(400, `"${p.name}": a barcode has no spaces.`); n.barcode = v; }
+        if (n.sku !== (p.sku || '') || n.barcode !== (p.barcode || '')) changed.push(p);
+    });
+    if (!changed.length) return res.json({ updated: 0 });
+    // every code once: SKUs among SKUs and barcodes among barcodes (case ignored), over all products after the change.
+    // Only a clash with a product being changed counts (two old products that already share a code are left alone).
+    const isChanged = new Set(changed.map(p => p.id));
+    for (const [field, label] of [['sku', 'SKU'], ['barcode', 'Barcode']]) {
+        const owners = new Map(); // code → products
+        for (const p of all) {
+            const v = next.get(p.id)[field].toLowerCase();
+            if (v) owners.set(v, [...(owners.get(v) || []), p]);
+        }
+        for (const ps of owners.values()) {
+            const mine = ps.find(p => isChanged.has(p.id) && next.get(p.id)[field] !== (p[field] || ''));
+            if (ps.length > 1 && mine) {
+                const theirs = ps.find(p => p !== mine);
+                throw new HttpError(400, `${label} "${next.get(mine.id)[field]}" would be used by both "${mine.name}" and "${theirs.name}". Each ${label} must be different.`);
+            }
+        }
+    }
+    const rows = changed.map(p => ({ productId: p.id, name: p.name, oldSku: p.sku || '', newSku: next.get(p.id).sku, oldBarcode: p.barcode || '', newBarcode: next.get(p.id).barcode }));
+    await withTx(t, async tx => {
+        for (const r of rows) await tx.product.update({ where: { id: r.productId }, data: { sku: r.newSku, barcode: r.newBarcode } });
+    }, { timeout: 120000 });
+    // the audit log: one entry per 40 products, each with the old → new codes in its details
+    const text = r => [r.oldSku !== r.newSku && `SKU "${r.oldSku || '—'}" → "${r.newSku || '—'}"`, r.oldBarcode !== r.newBarcode && `barcode "${r.oldBarcode || '—'}" → "${r.newBarcode || '—'}"`].filter(Boolean).join(', ');
+    for (let i = 0; i < rows.length; i += 40) {
+        const part = rows.slice(i, i + 40);
+        await audit(req, {
+            action: 'product.sku',
+            summary: `Stock & Price Management: SKU / barcode changed for ${rows.length} product(s)${rows.length > 40 ? ` (part ${i / 40 + 1})` : ''}: ${part.slice(0, 5).map(r => `"${r.name}" ${text(r)}`).join('; ')}${part.length > 5 ? ` … and ${part.length - 5} more` : ''}`,
+            details: { changes: part },
+        });
+    }
+    res.json({ updated: rows.length });
+});
+
+// ── Low Stock Alert (Stock & Price Management): set, clear, switch on / off the alert of one or many products ──
+// changes: [{ productId, stockAlert? (a quantity > 0, or null / '' = not set), stockAlertOn? }]. No automatic quantity:
+// a product without one never shows as low. reorderLevel follows (the alert in force) for PCs that have not updated.
+router.post('/stock-price/alerts', EDIT, async (req, res) => {
+    const t = req.user.tenantId;
+    const list = Array.isArray(req.body?.changes) ? req.body.changes.filter(c => c && typeof c === 'object' && c.productId) : [];
+    if (!list.length) throw new HttpError(400, 'Nothing to save.');
+    if (list.length > 2000) throw new HttpError(400, 'Save at most 2000 products at a time.');
+    const ids = [...new Set(list.map(c => String(c.productId)))];
+    const products = await prisma.product.findMany({ where: { tenantId: t, deletedAt: null, id: { in: ids } } });
+    const byId = new Map(products.map(p => [p.id, p]));
+    const todo = [];
+    for (const [i, c] of list.entries()) {
+        const p = byId.get(String(c.productId));
+        if (!p) throw new HttpError(400, 'A product in the list no longer exists. Reload the page and try again.');
+        if (p.type === 'SERVICE') throw new HttpError(400, `"${p.name}" is a service: it has no stock.`);
+        const data = {};
+        if (c.stockAlert !== undefined) {
+            const q = c.stockAlert === null || c.stockAlert === '' ? null : num(c.stockAlert, `Row ${i + 1} alert quantity`, { max: 1e9, allowEmpty: false });
+            data.stockAlert = q === null || q <= 0 ? null : Calc.q3(q);
+        }
+        if (c.stockAlertOn !== undefined) data.stockAlertOn = bool(c.stockAlertOn);
+        const alert = data.stockAlert !== undefined ? data.stockAlert : p.stockAlert, on = data.stockAlertOn !== undefined ? data.stockAlertOn : p.stockAlertOn;
+        if ((data.stockAlert === undefined || data.stockAlert === p.stockAlert) && (data.stockAlertOn === undefined || data.stockAlertOn === p.stockAlertOn)) continue;
+        data.reorderLevel = alert !== null && alert > 0 && on !== false ? alert : 0;
+        todo.push({ p, data });
+    }
+    if (todo.length) await withTx(t, async tx => { for (const x of todo) await tx.product.update({ where: { id: x.p.id }, data: x.data }); }, { timeout: 120000 });
+    if (todo.length) {
+        const say = x => { const d = x.data; return `"${x.p.name}" ${d.stockAlert !== undefined && d.stockAlert !== x.p.stockAlert ? `alert ${x.p.stockAlert ?? 'not set'} → ${d.stockAlert ?? 'not set'}` : ''}${d.stockAlertOn !== undefined && d.stockAlertOn !== x.p.stockAlertOn ? ` ${d.stockAlertOn ? 'switched on' : 'switched off'}` : ''}`.trim(); };
+        await audit(req, { action: 'inventory.stock_alert', summary: `Low stock alert changed for ${todo.length} product(s): ${todo.slice(0, 5).map(say).join('; ')}${todo.length > 5 ? ` … and ${todo.length - 5} more` : ''}` });
+    }
+    res.json({ updated: todo.length });
+});
+
 // the history of price and stock changes (newest first)
 router.get('/stock-price/history', COSTS, async (req, res) => {
     const t = req.user.tenantId;
     const where = { tenantId: t, deletedAt: null };
     if (req.query.productId) where.productId = String(req.query.productId);
     if (['RETAIL', 'WHOLESALE', 'COST', 'STOCK'].includes(req.query.field)) where.field = req.query.field;
+    if (!seeCost(req)) where.field = where.field === 'COST' ? '-' : where.field ? where.field : { not: 'COST' };
     const q = str(req.query.q, 100);
     if (q) where.productName = ci(q);
     if (req.query.from || req.query.to) {
@@ -640,8 +798,8 @@ router.get('/catalog', can('sales.create', 'purchases.manage', 'inventory.add', 
         prisma.productSerial.groupBy({ by: ['productId'], where: { tenantId: t, deletedAt: null, status: 'IN_STOCK' }, _count: true }),
     ]);
     // cashiers do not see what the shop paid for goods
-    const seeCost = ['inventory.add', 'inventory.edit', 'purchases.manage', 'reports.view'].some(k => Perms.has(req.user, k));
-    res.json(list.map(p => { const v = { ...productView(p, maps, levels), serialsInStock: (serialCounts.find(s => s.productId === p.id) || {})._count || 0 }; if (!seeCost) delete v.cost; return v; }));
+    const cost = seeCost(req);
+    res.json(list.map(p => { const v = { ...productView(p, maps, levels), serialsInStock: (serialCounts.find(s => s.productId === p.id) || {})._count || 0 }; if (!cost) delete v.cost; return v; }));
 });
 
 // serials in stock of a product (POS picks one)

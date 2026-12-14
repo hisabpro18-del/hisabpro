@@ -1,10 +1,10 @@
-// The super admin: clients, their users (only the super admin creates and edits users), plans, access periods, desktop PCs,
+// The super admin: clients, their users (the shop owner manages them too, under the same rules), plans, access periods, desktop PCs,
 // "Open workspace" and the activity log of every client.
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { prisma, withTx, ci } = require('../db');
 const { HttpError, str, need, isEmail, oneOf, bool } = require('../lib/http');
-const { authenticate, requireSuper, signWorkspaceToken, forgetUser, forgetTenant } = require('../auth');
+const { authenticate, requireSuper, signWorkspaceToken, forgetTenant } = require('../auth');
 const { audit } = require('../audit');
 const { checkNewPassword } = require('./auth');
 const { seedTenant } = require('../services/tenant');
@@ -12,16 +12,14 @@ const settings = require('../services/settings');
 const limits = require('../limits');
 const maintenance = require('../services/maintenance');
 const Perms = require('../../public/js/shared/permissions');
+const staff = require('../services/staff-users');
 const Plans = require('../../public/js/shared/plans');
 const Access = require('../../public/js/shared/access');
 
 const router = express.Router();
 router.use(authenticate, requireSuper);
 
-const userView = u => ({
-    id: u.id, email: u.email, name: u.name, role: u.role, permissions: Perms.parse(u.permissions), active: u.active,
-    locked: !!(u.lockedUntil && u.lockedUntil > new Date()), mustChangePassword: u.mustChangePassword, lastLoginAt: u.lastLoginAt, createdAt: u.createdAt,
-});
+const userView = u => require('../services/staff-users').view(u);
 const accessText = t => (t.accessEndsAt ? `${t.accessCount} ${String(t.accessUnit).toLowerCase()}(s), last day ${Access.pkDay(t.accessEndsAt)}` : 'no time limit');
 const planOf = v => {
     if (v === undefined) return undefined;
@@ -154,70 +152,25 @@ router.post('/clients/:id/access', async (req, res) => {
 });
 
 // ── users of a client ──
-async function findUser(tenantId, uid) {
-    const u = await prisma.user.findFirst({ where: { id: uid, tenantId, deletedAt: null } });
-    if (!u) throw new HttpError(404, 'User not found.');
-    return u;
-}
-const activeOwners = (tenantId, exceptId) => prisma.user.count({ where: { tenantId, role: 'OWNER', active: true, deletedAt: null, id: { not: exceptId } } });
-
 router.get('/clients/:id/users', async (req, res) => {
     await findTenant(req.params.id);
     res.json((await prisma.user.findMany({ where: { tenantId: req.params.id, deletedAt: null }, orderBy: { createdAt: 'asc' } })).map(userView));
 });
 
+// add / change / reset: the same rules as the shop's own Users screen (src/services/staff-users.js)
 router.post('/clients/:id/users', async (req, res) => {
     const t = await findTenant(req.params.id);
-    const b = req.body || {};
-    const email = str(b.email, 200).toLowerCase();
-    if (!isEmail(email)) throw new HttpError(400, 'Enter a valid email (it is the login).');
-    const name = need(b.name, 'Full name', 100);
-    const role = oneOf(b.role, Perms.ROLES, 'Role');
-    const pw = checkNewPassword(b.password, email);
-    if (await prisma.user.findUnique({ where: { email } })) throw new HttpError(400, 'That email is already registered.');
-    await limits.assertRoom(t.id, 'users');
-    const permissions = role === 'OWNER' ? Perms.ALL : (Array.isArray(b.permissions) ? Perms.clean(b.permissions) : Perms.PRESETS[role]);
-    const u = await prisma.user.create({ data: { tenantId: t.id, email, name, role, permissions: JSON.stringify(permissions), passwordHash: await bcrypt.hash(pw, 10), mustChangePassword: true } });
-    await audit(req, { tenantId: t.id, action: 'user.create', summary: `User ${email} added to "${t.name}" as ${Perms.ROLE_LABEL[role]}` });
-    res.json(userView(u));
+    res.json(await staff.create({ superAdmin: true, req }, t, req.body || {}));
 });
 
 router.patch('/clients/:id/users/:uid', async (req, res) => {
     const t = await findTenant(req.params.id);
-    const u = await findUser(t.id, req.params.uid);
-    const b = req.body || {};
-    const data = {};
-    if (b.name !== undefined) data.name = need(b.name, 'Full name', 100);
-    if (b.role !== undefined) data.role = oneOf(b.role, Perms.ROLES, 'Role');
-    const role = data.role || u.role;
-    if (b.permissions !== undefined || data.role) data.permissions = JSON.stringify(role === 'OWNER' ? Perms.ALL : Perms.clean(b.permissions ?? Perms.PRESETS[role]));
-    if (b.active !== undefined) data.active = bool(b.active);
-    if (b.email !== undefined && str(b.email, 200).toLowerCase() !== u.email) {
-        const email = str(b.email, 200).toLowerCase();
-        if (!isEmail(email)) throw new HttpError(400, 'Enter a valid email.');
-        if (await prisma.user.findUnique({ where: { email } })) throw new HttpError(400, 'That email is already registered.');
-        data.email = email;
-    }
-    const losesOwner = u.role === 'OWNER' && u.active && ((data.role && data.role !== 'OWNER') || data.active === false);
-    if (losesOwner && !(await activeOwners(t.id, u.id))) throw new HttpError(400, 'Keep at least one active owner on the account.');
-    if (data.active === true && !u.active) await limits.assertRoom(t.id, 'users');
-    if (data.email || data.active === false || (data.role && data.role !== u.role) || data.permissions) data.tokenVersion = { increment: 1 };
-    const upd = await prisma.user.update({ where: { id: u.id }, data });
-    forgetUser(u.id);
-    const what = [data.name && data.name !== u.name && 'name', data.email && `login ${u.email} → ${data.email}`, data.role && data.role !== u.role && `role → ${Perms.ROLE_LABEL[data.role]}`,
-        data.permissions && 'permissions changed', data.active === false && u.active && 'switched off', data.active === true && !u.active && 'switched on'].filter(Boolean);
-    if (what.length) await audit(req, { tenantId: t.id, action: 'user.update', summary: `User ${u.email}: ${what.join(', ')}` });
-    res.json(userView(upd));
+    res.json(await staff.update({ superAdmin: true, req }, t, req.params.uid, req.body || {}));
 });
 
 router.post('/clients/:id/users/:uid/reset-password', async (req, res) => {
     const t = await findTenant(req.params.id);
-    const u = await findUser(t.id, req.params.uid);
-    const pw = checkNewPassword(req.body?.password, u.email);
-    const upd = await prisma.user.update({ where: { id: u.id }, data: { passwordHash: await bcrypt.hash(pw, 10), mustChangePassword: true, tokenVersion: { increment: 1 }, failedLogins: 0, lockedUntil: null } });
-    forgetUser(u.id);
-    await audit(req, { tenantId: t.id, action: 'user.password_reset', summary: `Password reset for ${u.email} (must change at next sign-in; unlocked)` });
-    res.json(userView(upd));
+    res.json(await staff.resetPassword({ superAdmin: true, req }, t, req.params.uid, req.body?.password));
 });
 
 // ── desktop PCs of a client ──

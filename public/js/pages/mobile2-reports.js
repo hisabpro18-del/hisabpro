@@ -4,7 +4,9 @@
 // balance, payment mode, notes and photos, closing balance). Server: /api/reports/*, /api/parties/:id/ledger.
 const { html, raw, icon, api, ui, fmt, t } = HP;
 const M = () => HP.mob;
-const TABS = [['overview', 'Overview'], ['customers', 'Customers'], ['vendors', 'Vendors'], ['stock', 'Godown stock'], ['payments', 'Payments']];
+// customers' balances need khata.view and vendors' need vendors.manage (the server refuses them too)
+const ALL_TABS = [['overview', 'Overview'], ['customers', 'Customers', 'khata.view'], ['vendors', 'Vendors', 'vendors.manage'], ['stock', 'Godown stock'], ['payments', 'Payments']];
+const tabsNow = () => ALL_TABS.filter(x => !x[2] || Perms.has(HP.session, x[2]));
 const rangeLine = r => (r ? (r.fromDay === r.toDay ? fmt.date(r.fromDay) : `${fmt.date(r.fromDay)} – ${fmt.date(r.toDay)}`) : '');
 const daysAgo = d => Math.max(0, Math.round((Date.now() - new Date(d).getTime()) / 86400000));
 // WhatsApp with a text and no number yet: WhatsApp asks whom to send it to
@@ -22,7 +24,8 @@ function printReport(title, sub, head, rows, foot) {
           ${foot ? html`<tfoot><tr>${foot.map((c, i) => html`<td style="text-align:${head[i] && head[i].r ? 'right' : 'left'};font-weight:700;border-top:2px solid #000;padding:4px">${c}</td>`)}</tr></tfoot>` : ''}</table>
         <div style="margin-top:8px;color:#777">${t('Printed')} ${fmt.dateTime(new Date())} · HisabPro</div></div>`);
 }
-const shareBar = () => html`<div class="mt-3 grid grid-cols-2 gap-2"><button type="button" class="btn btn-outline h-10 justify-center" data-share>${icon('arrowRight')}WhatsApp</button><button type="button" class="btn btn-outline h-10 justify-center" data-printr>${icon('printer')}${t('Print / PDF')}</button></div>`;
+// WhatsApp / Print / PDF of a report only for "CSV / Excel / PDF export"
+const shareBar = () => (!Perms.has(HP.session, 'data.export') ? '' : html`<div class="mt-3 grid grid-cols-2 gap-2"><button type="button" class="btn btn-outline h-10 justify-center" data-share>${icon('arrowRight')}WhatsApp</button><button type="button" class="btn btn-outline h-10 justify-center" data-printr>${icon('printer')}${t('Print / PDF')}</button></div>`);
 // the search above a report's list
 const searchBox = (placeholder, value) => html`<div class="relative mt-3"><span class="pointer-events-none absolute inset-y-0 start-3 flex items-center text-muted">${icon('search', 'w-4 h-4')}</span><input class="input h-11 w-full ps-9" type="search" data-rq value="${value}" placeholder="${t(placeholder)}" autocomplete="off" aria-label="${t('Search')}"></div>`;
 // does a row match the search? Words match anywhere; a number (0300-12…, 0300 12…) also matches a phone written with or without dashes
@@ -39,13 +42,13 @@ const payHit = (q, x) => matches(q, x.partyName, x.number, x.reference);
 HP.page('/m/reports', {
     title: 'Reports', mobile: true, perm: 'reports.view',
     async render(el, params, query) {
-        let tab = TABS.some(x => x[0] === query.tab) ? query.tab : 'overview';
+        let tab = tabsNow().some(x => x[0] === query.tab) ? query.tab : 'overview';
         let preset = M().PERIODS.some(p => p[0] === query.preset) ? query.preset : tab === 'overview' ? 'today' : 'month';
         let sub = 'all', dir = '', mode = '', at = 'ALL', bal = 'RECV';
         let last = null; // the data on screen (for WhatsApp / print)
         let rq = '', drawRows = null; // the search on the list, and redrawing just the list (the keyboard stays open)
         const frame = () => {
-            ui.mount(el, html`<div class="thin-scroll -mx-4 flex gap-2 overflow-x-auto px-4 pb-1" data-tabsm>${TABS.map(([v, l]) => html`<button type="button" class="chip shrink-0 normal-case ${v === tab ? 'chip-on' : ''}" data-tab="${v}">${t(l)}</button>`)}</div>
+            ui.mount(el, html`<div class="thin-scroll -mx-4 flex gap-2 overflow-x-auto px-4 pb-1" data-tabsm>${tabsNow().map(([v, l]) => html`<button type="button" class="chip shrink-0 normal-case ${v === tab ? 'chip-on' : ''}" data-tab="${v}">${t(l)}</button>`)}</div>
               <div class="mt-3">${M().chips('period', [...M().PERIODS, ['year', 'This year']], preset)}</div>
               <div class="mt-4" data-body>${ui.loading()}</div>`);
             load().catch(e => ui.mount(el.querySelector('[data-body]'), html`<div class="text-sm text-bad">${e.message}</div>`));
@@ -61,9 +64,10 @@ HP.page('/m/reports', {
         async function overview() {
             const [d, f] = await Promise.all([api.get('/api/reports/dashboard', { preset }), api.get('/api/reports/financial', { preset })]);
             const p = d.period, cf = f.cashflow || { in: 0, out: 0, net: 0 };
+            const profit = Perms.has(HP.session, 'cost.view') && f.pl ? f.pl.netProfit : null;
             last = null;
             ui.mount(body(), html`<div class="eyebrow mb-2">${t('Sales & profit')}</div>
-              <div class="grid grid-cols-2 gap-3">${M().stat('Sales', fmt.money(p.netSales), '', `${p.salesCount} ${t('bills')}`)}${M().stat('Profit', fmt.money(p.netProfit), p.netProfit < 0 ? 'bad' : 'good')}
+              <div class="grid grid-cols-2 gap-3">${M().stat('Sales', fmt.money(p.netSales), '', `${p.salesCount} ${t('bills')}`)}${profit === null ? M().stat('Bills', String(p.salesCount || 0)) : M().stat('Profit', fmt.money(profit), profit < 0 ? 'bad' : 'good')}
                 ${M().stat('Expenses', fmt.money(p.expenses), 'bad')}${M().stat('Purchases', fmt.money(p.purchases))}</div>
               <div class="eyebrow mb-2 mt-5">${t('Cash in & out')}</div>
               <div class="grid grid-cols-2 gap-3">${M().stat('Money in', fmt.money(cf.in), 'good')}${M().stat('Money out', fmt.money(cf.out), 'bad')}</div>
@@ -71,8 +75,8 @@ HP.page('/m/reports', {
               <div class="eyebrow mb-2 mt-5">${t('Right now')}</div>
               <div class="grid grid-cols-2 gap-3">${M().stat('Cash & bank', fmt.money(d.live.cashBank))}
                 <a href="/m/stock?filter=LOW" data-link>${M().stat('Low stock items', String(d.lowStockCount || 0), d.lowStockCount ? 'warn' : '')}</a>
-                <button type="button" class="text-start" data-tab="customers">${M().stat('To receive', fmt.money(d.live.receivable), 'warn')}</button>
-                <button type="button" class="text-start" data-tab="vendors">${M().stat('To pay', fmt.money(d.live.payable), 'bad')}</button></div>
+                ${d.live.receivable === null ? '' : html`<button type="button" class="text-start" data-tab="customers">${M().stat('To receive', fmt.money(d.live.receivable), 'warn')}</button>`}
+                ${d.live.payable === null ? '' : html`<button type="button" class="text-start" data-tab="vendors">${M().stat('To pay', fmt.money(d.live.payable), 'bad')}</button>`}</div>
               <p class="mt-4 text-center text-xs text-muted" dir="ltr">${rangeLine(d.range)}</p>`);
         }
         async function parties(type) {

@@ -1,5 +1,5 @@
-// Settings (Company Profile, Receipt & POS, Localization) and Users (read-only: HisabPro administration adds and changes
-// users). Fields, defaults and labels follow reference/REFERENCE.md › Settings and › Users.
+// Settings (Company Profile, Receipt & POS, Localization). Fields, defaults and labels follow reference/REFERENCE.md ›
+// Settings. Users are in pages/users.js.
 const { html, raw, icon, api, ui, fmt, t } = HP;
 
 const SWATCHES = ['#4f46e5', '#0ea5e9', '#059669', '#d97706', '#dc2626', '#7c3aed', '#18181b'];
@@ -80,6 +80,9 @@ HP.page('/settings', {
               ${subCard('POS Preferences', 'How the POS Terminal behaves on every counter', html`<div class="grid grid-cols-12 gap-3">
                 ${ui.field({ name: 'allowNegativeStock', label: 'Allow selling below zero stock', help: 'Off: a sale is refused when stock would go below zero', type: 'switch', value: pos.allowNegativeStock, half: true })}
                 ${ui.field({ name: 'wholesaleMode', label: 'Wholesale Mode', help: 'Start the POS with wholesale prices', type: 'switch', value: pos.wholesaleMode, half: true })}
+                ${ui.field({ name: 'discountLimit', label: 'Discount limit without admin password (%)', type: 'number', value: pos.discountLimit || '', placeholder: 'No limit', half: true, help: 'A bigger bill discount asks for the admin password (owners are never asked). Empty = no limit' })}
+                ${ui.field({ name: 'roundTo', label: 'Round off button in the POS', type: 'select', value: String(pos.roundTo || 0), half: true, options: [['0', 'Off'], ['1', 'To whole rupees'], ['5', 'Down to Rs 5'], ['10', 'Down to Rs 10'], ['50', 'Down to Rs 50'], ['100', 'Down to Rs 100']], help: 'Round off takes the bill down to a round figure (the difference prints as Round Off)' })}
+                ${ui.field({ name: 'showProfitOnDashboard', label: 'Show Profit on the Dashboard', help: 'Off: the Profit and Gross Profit cards leave the dashboard (Reports still show them)', type: 'switch', value: pos.showProfitOnDashboard !== false, half: true })}
                 <div class="col-span-12 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line px-4 py-3"><div><div class="text-sm font-medium">Default POS screen</div><div class="text-xs text-muted">What the POS Terminal opens with</div></div>${segChoice('defaultMode', [['VISUAL', 'Visual / Touch'], ['BARCODE', 'Retail / Barcode']], pos.defaultMode)}</div></div>`)}
               <div class="border-t border-line pt-5"><div class="font-semibold">Document Numbering & Legal Text</div><div class="mb-4 mt-0.5 text-xs text-muted">Server-synced fields shown on all invoice templates</div>
                 ${ui.grid(
@@ -167,7 +170,7 @@ HP.page('/settings', {
                     r.autoPrint = v.autoPrint;
                     s.receipt = await api.put('/api/settings/receipt', r);
                     s.numbering = await api.put('/api/settings/numbering', { invoicePrefix: v.invoicePrefix, purchasePrefix: v.purchasePrefix, footer: v.footer, terms: v.terms });
-                    s.pos = await api.put('/api/settings/pos', { allowNegativeStock: v.allowNegativeStock, wholesaleMode: v.wholesaleMode, defaultMode: v.defaultMode });
+                    s.pos = await api.put('/api/settings/pos', { allowNegativeStock: v.allowNegativeStock, wholesaleMode: v.wholesaleMode, defaultMode: v.defaultMode, discountLimit: v.discountLimit === '' ? 0 : Number(v.discountLimit), roundTo: v.roundTo, showProfitOnDashboard: v.showProfitOnDashboard });
                     rc = { ...s.receipt }; pos = { ...s.pos };
                 } else {
                     s.localization = await api.put('/api/settings/localization', { ...v, expiryReminderDays: Number(v.expiryReminderDays), fiscalStartMonth: Number(v.fiscalStartMonth) });
@@ -181,61 +184,4 @@ HP.page('/settings', {
     },
 });
 
-// ───────── Users (read-only) ─────────
-const AVATAR = ['bg-violet-500', 'bg-indigo-500', 'bg-emerald-500', 'bg-amber-500', 'bg-rose-500', 'bg-sky-500'];
-const initials = u => (u.name || u.email || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase();
-const ROLE_ROWS = [['OWNER', 'Admins', '#7c3aed'], ['MANAGER', 'Managers', '#6366f1'], ['CASHIER', 'Cashiers', '#10b981']];
-
-HP.page('/users', {
-    title: 'Users', perm: 'settings.manage',
-    async render(el) {
-        const d = await api.get('/api/settings/users');
-        const charts = [];
-        let q = '';
-        const total = d.users.length;
-        const rows = () => {
-            const list = d.users.filter(u => !q || `${u.name} ${u.email}`.toLowerCase().includes(q));
-            if (!list.length) return html`<tr><td colspan="5" class="py-10 text-center text-sm text-muted">No users match.</td></tr>`;
-            return html`${list.map(u => html`<tr>
-                <td><div class="flex items-center gap-3"><span class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white ${AVATAR[(u.email || '').length % AVATAR.length]}">${initials(u)}</span>
-                  <div class="min-w-0"><div class="font-medium">${u.name || '—'}</div><div class="truncate text-xs text-muted">${u.email}</div></div></div></td>
-                <td>${ui.badge(u.roleLabel, u.role === 'OWNER' ? 'accent' : u.role === 'MANAGER' ? 'good' : 'gray', false)}</td>
-                <td><span class="inline-flex items-center gap-2 text-sm"><span class="h-2 w-2 rounded-full ${u.active ? 'bg-emerald-500' : 'bg-slate-400'}"></span>${u.active ? 'Active' : 'Inactive'}</span></td>
-                <td>${u.createdAt ? fmt.date(u.createdAt) : '—'}</td>
-                <td>${u.lastLoginAt ? fmt.dateTime(u.lastLoginAt) : html`<span class="text-muted">Never</span>`}</td></tr>`)}`;
-        };
-        const roleRows = ROLE_ROWS.filter(([k]) => d.roles[k] || k === 'OWNER');
-        ui.mount(el, html`${ui.pageHeader({ title: t('Users'), subtitle: 'Manage staff accounts, roles, and granular permissions for your shop.' })}
-          <div class="grid gap-6 lg:grid-cols-2">
-            <div class="card card-pad"><div class="font-semibold">Staff Role Distribution</div><div class="mt-0.5 text-xs text-muted">Admins, managers, and cashiers across your team</div>
-              <div class="mt-4 flex flex-wrap items-center gap-8" style="min-height:240px"><div class="relative h-[180px] w-[180px] shrink-0"><canvas data-roles aria-label="Users by role"></canvas>
-                <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center"><span class="text-2xl font-bold">${total}</span><span class="text-[10px] font-semibold tracking-wider text-muted">TOTAL</span></div></div>
-                <div class="min-w-0 flex-1 space-y-3">${roleRows.map(([k, l, c]) => html`<div class="flex items-center gap-3 text-sm"><span class="h-2.5 w-2.5 rounded-full" style="background:${c}"></span><span class="flex-1">${l}</span><span class="font-semibold">${d.roles[k] || 0}</span><span class="w-12 text-right text-xs text-muted">${fmt.pct(total ? ((d.roles[k] || 0) / total) * 100 : 0, 0)}</span></div>`)}</div></div></div>
-            <div class="card card-pad"><div class="font-semibold">System Activity</div><div class="mt-0.5 text-xs text-muted">Sign-ins and sales recorded over the past week</div>
-              <div class="relative mt-4 h-[240px]"><canvas data-activity aria-label="Sign-ins and sales per day"></canvas></div></div>
-          </div>
-          <div class="card mt-6">
-            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4"><input class="input max-w-md" placeholder="Search users…" data-q aria-label="Search users">
-              <div class="flex items-center gap-2 text-sm text-muted">${icon('info', 'w-4 h-4')}Users are added and changed by HisabPro administration</div></div>
-            <div class="overflow-x-auto thin-scroll"><table class="tbl"><thead><tr><th>USER PROFILE</th><th>ROLE</th><th>STATUS</th><th>ADDED DATE</th><th>LAST SIGN-IN</th></tr></thead><tbody data-rows>${rows()}</tbody></table></div>
-          </div>`);
-        const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; };
-        charts.push(ui.chart(el.querySelector('[data-roles]'), {
-            type: 'doughnut',
-            data: { labels: roleRows.map(r => r[1]), datasets: [{ data: roleRows.map(r => d.roles[r[0]] || 0), backgroundColor: roleRows.map(r => r[2]), borderColor: ui.css('--color-surface'), borderWidth: 3 }] },
-            options: { responsive: true, maintainAspectRatio: false, cutout: '70%', plugins: { legend: { display: false } } },
-        }));
-        charts.push(ui.chart(el.querySelector('[data-activity]'), {
-            type: 'line',
-            data: { labels: d.activity.map(a => a.label), datasets: [
-                { label: 'Sign-ins', data: d.activity.map(a => a.signIns), borderColor: '#6366f1', borderWidth: 2, tension: 0.4, pointRadius: 0, pointHoverRadius: 4, fill: true,
-                    backgroundColor: c => { const a = c.chart.chartArea; if (!a) return rgba('#6366f1', 0.2); const g = c.chart.ctx.createLinearGradient(0, a.top, 0, a.bottom); g.addColorStop(0, rgba('#6366f1', 0.35)); g.addColorStop(1, rgba('#6366f1', 0.02)); return g; } },
-                { label: 'Sales', data: d.activity.map(a => a.sales), borderColor: '#10b981', borderWidth: 2, tension: 0.4, pointRadius: 0, pointHoverRadius: 4, fill: false },
-            ] },
-            options: { responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false }, plugins: { legend: { display: true, labels: { usePointStyle: true, boxWidth: 8 } } },
-                scales: { x: { grid: { display: false }, border: { display: false } }, y: { beginAtZero: true, grid: { color: ui.css('--color-line') }, border: { display: false, dash: [4, 4] }, ticks: { precision: 0, maxTicksLimit: 5 } } } },
-        }));
-        ui.on(el, 'input', '[data-q]', (e, i) => { q = i.value.trim().toLowerCase(); const tb = el.querySelector('[data-rows]'); tb.innerHTML = String(rows()); ui.repage(tb); });
-        return () => charts.forEach(c => { try { c && c.destroy(); } catch { } });
-    },
-});
+// Administration → Users (management and the approvals log) is in pages/users.js

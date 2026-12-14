@@ -13,10 +13,22 @@ const settings = require('../services/settings');
 const syncState = require('../sync/state');
 const config = require('../config');
 const Calc = require('../../public/js/shared/calc');
+const Perms = require('../../public/js/shared/permissions');
 
 const router = express.Router();
 router.use(authenticate);
 const VIEW = can('reports.view');
+// cost prices and profit are only for users with "View cost price & profit" (cost.view): without it the same reports
+// come without those figures (taken out here, on the server, not only hidden on the screen)
+const seesCost = req => Perms.has(req.user, 'cost.view');
+const COST = (req, res, next) => (seesCost(req) ? next() : next(new HttpError(403, 'You do not have permission to see cost prices and profit. Ask the shop owner.')));
+// customers' udhaar balances only with "Udhar ledger & customer balances" (khata.view); what the shop owes its vendors
+// only with "Vendor details" (vendors.manage)
+const seesKhata = req => Perms.has(req.user, 'khata.view');
+const seesVendors = req => Perms.has(req.user, 'vendors.manage');
+const VENDORS = (req, res, next) => (seesVendors(req) ? next() : next(new HttpError(403, 'You do not have permission to see vendor details and balances. Ask the shop owner.')));
+const PROFIT_KEYS = ['cogs', 'netProfit', 'margin', 'avgCost', 'grossProfit', 'profit', 'cost', 'value', 'restockCapital', 'valueRisk'];
+const noCost = row => { const o = { ...row }; for (const k of PROFIT_KEYS) if (k in o) o[k] = null; return o; };
 
 const within = r => ({ gte: r.from, lt: r.to });
 const rangeView = r => ({ preset: r.preset, fromDay: r.fromDay, toDay: r.toDay, days: r.days.length });
@@ -43,16 +55,20 @@ router.get('/dashboard', VIEW, async (req, res) => {
         reports.productSales(t, r), reports.receivables(t), reports.payables(t), reports.cashAndBank(t), reports.stockValuation(t),
         prisma.accountTxn.findMany({ where: { tenantId: t, deletedAt: null, type: { notIn: ['TRANSFER_IN', 'TRANSFER_OUT'] } }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }], take: 5 }),
     ]);
-    const fig = (x, pu) => ({ salesTotal: x.salesTotal, netSales: x.salesTotal - x.returnsTotal, salesCount: x.salesCount, volume: x.salesTotal, returnsTotal: x.returnsTotal, netProfit: x.netProfit, purchases: pu.total, expenses: x.expenses, grossProfit: x.grossProfit, revenue: x.revenue });
+    // Profit and Gross Profit leave the dashboard when the shop turns them off (Settings → POS: Show Profit on the
+    // Dashboard) and for users without cost.view; the reports keep them
+    const showProfit = (await settings.get(t, 'pos')).showProfitOnDashboard !== false && seesCost(req);
+    const fig = (x, pu) => ({ salesTotal: x.salesTotal, netSales: x.salesTotal - x.returnsTotal, salesCount: x.salesCount, volume: x.salesTotal, returnsTotal: x.returnsTotal, purchases: pu.total, expenses: x.expenses, revenue: x.revenue,
+        ...(showProfit ? { netProfit: x.netProfit, grossProfit: x.grossProfit } : {}) });
     const period = fig(pl, pur), previous = fig(plPrev, purPrev);
     const reminderDays = Number(r.loc.expiryReminderDays) || 30;
     const [low, exp, cashflow] = await Promise.all([reports.lowStock(t, { valuation }), reports.expiring(t, { withinDays: reminderDays, valuation }), cashflowRows(t, txns)]);
     res.json({
-        range: rangeView(r),
+        range: rangeView(r), showProfit,
         period, previous,
-        deltas: reports.deltas(period, previous, ['salesTotal', 'netSales', 'netProfit', 'purchases', 'expenses', 'grossProfit', 'revenue']),
-        live: { receivable: recv.total, payable: pay.total, cashBank: cash.total },
-        trend: series.map(d => ({ day: d.day, revenue: d.revenue, netProfit: d.netProfit })),
+        deltas: reports.deltas(period, previous, ['salesTotal', 'netSales', 'purchases', 'expenses', 'revenue', ...(showProfit ? ['netProfit', 'grossProfit'] : [])]),
+        live: { receivable: seesKhata(req) ? recv.total : null, payable: seesVendors(req) ? pay.total : null, cashBank: cash.total },
+        trend: series.map(d => ({ day: d.day, revenue: d.revenue, ...(showProfit ? { netProfit: d.netProfit } : {}) })),
         categories: reports.byCategory(sold).filter(c => c.revenue > 0).map(c => ({ name: c.name, revenue: c.revenue })),
         cashflow,
         lowStock: low.slice(0, 10).map(x => ({ id: x.id, name: x.name, stock: x.stock, unit: x.unit, reorderLevel: x.reorderLevel, status: x.status })),
@@ -63,7 +79,7 @@ router.get('/dashboard', VIEW, async (req, res) => {
             { id: 'receivables', ok: recv.total <= 0, count: recv.count, amount: recv.total },
             { id: 'restock', ok: low.length === 0, count: low.length },
             { id: 'expiry', ok: exp.length === 0, count: exp.length, days: reminderDays },
-        ],
+        ].filter(h => (h.id !== 'vendors' || seesVendors(req)) && (h.id !== 'receivables' || seesKhata(req))),
     });
 });
 
@@ -116,11 +132,12 @@ router.get('/sales', VIEW, async (req, res) => {
     if (N(dueAgg._sum.due) > 0) payments.push({ method: 'CREDIT', label: 'Credit (Udhar)', amount: N(dueAgg._sum.due) });
     payments.sort((a, b) => b.amount - a.amount);
     const byRevenue = [...sold].sort((a, b) => b.revenue - a.revenue);
+    const cost = seesCost(req);
     res.json({
-        range: rangeView(r), kpis, previous, deltas: reports.deltas(kpis, previous, ['count', 'total', 'tax', 'due']),
+        range: rangeView(r), seesCost: cost, kpis, previous, deltas: reports.deltas(kpis, previous, ['count', 'total', 'tax', 'due']),
         daily: series.map(d => ({ day: d.day, count: d.count, subtotal: d.subtotal, discount: d.discount, tax: d.tax, total: d.total, due: d.due })),
         top: byRevenue.filter(x => x.revenue > 0).slice(0, 10).map(x => ({ name: x.name, revenue: x.revenue })),
-        payments, products: byRevenue, categories: reports.byCategory(sold),
+        payments, products: cost ? byRevenue : byRevenue.map(noCost), categories: cost ? reports.byCategory(sold) : reports.byCategory(sold).map(noCost),
     });
 });
 
@@ -146,7 +163,7 @@ router.get('/purchases', VIEW, async (req, res) => {
         range: rangeView(r), kpis: pick(cur), previous: pick(prev), deltas: reports.deltas(pick(cur), pick(prev), k),
         daily: [...days.values()].sort((a, b) => (a.day < b.day ? -1 : 1)),
         suppliers: [...sup.values()].sort((a, b) => b.total - a.total),
-        payables: pay,
+        payables: seesVendors(req) ? pay : null,
     });
 });
 
@@ -168,13 +185,14 @@ router.get('/inventory', VIEW, async (req, res) => {
     const nonMoving = valuation.products.filter(x => x.stock > 0 && !moved.has(x.id))
         .map(x => ({ ...x, lastSold: last[x.id] || null, daysIdle: last[x.id] ? Math.floor((now - new Date(last[x.id])) / 86400000) : null }))
         .sort((a, b) => b.value - a.value);
+    const cost = seesCost(req), hide = list => (cost ? list : list.map(noCost));
     res.json({
-        range: rangeView(r),
-        kpis: { value: valuation.value, retailValue: valuation.retailValue, activeProducts: valuation.activeCount, units: valuation.units, lowStock: low.length },
-        byCategory: valuation.byCategory,
-        lowStock: low, register: valuation.products,
-        expiry: exp.map(x => ({ ...x, status: x.daysLeft < 0 ? 'Expired' : x.daysLeft <= reminderDays ? 'Expiring soon' : 'OK' })),
-        reminderDays, nonMoving,
+        range: rangeView(r), seesCost: cost,
+        kpis: { value: cost ? valuation.value : null, retailValue: valuation.retailValue, activeProducts: valuation.activeCount, units: valuation.units, lowStock: low.length },
+        byCategory: cost ? valuation.byCategory : [],
+        lowStock: hide(low), register: hide(valuation.products),
+        expiry: hide(exp.map(x => ({ ...x, status: x.daysLeft < 0 ? 'Expired' : x.daysLeft <= reminderDays ? 'Expiring soon' : 'OK' }))),
+        reminderDays, nonMoving: hide(nonMoving),
     });
 });
 
@@ -226,13 +244,17 @@ router.get('/financial', VIEW, async (req, res) => {
         const debit = s ? N(s._sum.debit) : 0, credit = s ? N(s._sum.credit) : 0;
         return { id: c.id, name: c.name, phone: c.phone, debit, credit, balance: debit - credit, lastDate: s ? s._max.date : null };
     }).filter(c => c.debit || c.credit).sort((a, b) => b.balance - a.balance);
+    const K = seesKhata(req), V = seesVendors(req), C = seesCost(req);
+    // net worth needs every part: without one of them only the parts the user may see are sent
+    const whole = K && V && C;
     const assets = cash.total + valuation.value + recv.total, liabilities = pay.total;
     res.json({
-        range: rangeView(r),
+        range: rangeView(r), sees: { khata: K, vendors: V, cost: C },
         cashflow: { in: moneyIn, out: moneyOut, net: moneyIn - moneyOut, byType },
-        receivables: recv, payables: pay, pl,
-        netWorth: { cashBank: cash.total, accounts: cash.accounts, stockValue: valuation.value, receivables: recv.total, payables: pay.total, assets, liabilities, netWorth: assets - liabilities, invested, withdrawn },
-        khata,
+        receivables: K ? recv : null, payables: V ? pay : null, pl: C ? pl : null,
+        netWorth: { cashBank: cash.total, accounts: cash.accounts, stockValue: C ? valuation.value : null, receivables: K ? recv.total : null, payables: V ? pay.total : null,
+            assets: whole ? assets : null, liabilities: V ? liabilities : null, netWorth: whole ? assets - liabilities : null, invested, withdrawn },
+        khata: K ? khata : [],
     });
 });
 
@@ -269,7 +291,7 @@ router.get('/tax', VIEW, async (req, res) => {
 });
 
 // ── Profit & Loss ──
-router.get('/profit-loss', VIEW, async (req, res) => {
+router.get('/profit-loss', VIEW, COST, async (req, res) => {
     const t = req.user.tenantId;
     const r = await reports.rangeFor(t, req.query);
     res.json({ range: rangeView(r), pl: await reports.profitAndLoss(t, r) });
@@ -286,7 +308,8 @@ router.get('/product-performance', VIEW, async (req, res) => {
     const revenue = sumBy(products, 'revenue'), profit = sumBy(products, 'netProfit');
     const topProfit = products.length ? products.reduce((a, b) => (b.netProfit > a.netProfit ? b : a)) : null;
     const topVolume = products.length ? products.reduce((a, b) => (b.qty > a.qty ? b : a)) : null;
-    res.json({ range: rangeView(r), products, categories: cats, summary: { revenue, profit, avgMargin: reports.pct(profit, revenue), topProfit, topVolume } });
+    if (!seesCost(req)) return res.json({ range: rangeView(r), seesCost: false, products: products.map(noCost), categories: cats, summary: { revenue, profit: null, avgMargin: null, topProfit: null, topVolume: topVolume && noCost(topVolume) } });
+    res.json({ range: rangeView(r), seesCost: true, products, categories: cats, summary: { revenue, profit, avgMargin: reports.pct(profit, revenue), topProfit, topVolume } });
 });
 
 // ── Reminders (Action Center & Alert Dashboard) ──
@@ -308,14 +331,15 @@ router.get('/reminders', VIEW, async (req, res) => {
     }
     const old = o => o.buckets['61-90'] + o.buckets['90+'] > 0;
     const score = Math.max(0, 100 - Math.min(30, low.length) - Math.min(20, 5 * exp.length) - Math.min(25, 5 * recv.parties.filter(old).length) - Math.min(25, 5 * pay.parties.filter(old).length));
+    const cost = seesCost(req);
     res.json({
-        window: { days, upTo: days * 2 },
-        kpis: { overdueCollect: recv.total, olderThan30: recv.buckets['31-60'] + recv.buckets['61-90'] + recv.buckets['90+'], payablesDue: pay.total, atRisk: new Set([...lowIds, ...expIds]).size, healthScore: score },
-        aging: { receivables: recv.buckets, payables: pay.buckets },
-        valueAtRisk: { total: valuation.value, ...risk },
-        lowStock: low,
-        expiring: exp.map(x => ({ ...x, tier: x.daysLeft < 0 ? 'expired' : x.daysLeft <= days ? 'urgent' : 'upcoming', valueRisk: x.value })),
-        customers: recv.parties, suppliers: pay.parties,
+        window: { days, upTo: days * 2 }, seesCost: cost,
+        kpis: { overdueCollect: seesKhata(req) ? recv.total : null, olderThan30: seesKhata(req) ? recv.buckets['31-60'] + recv.buckets['61-90'] + recv.buckets['90+'] : null, payablesDue: seesVendors(req) ? pay.total : null, atRisk: new Set([...lowIds, ...expIds]).size, healthScore: score },
+        aging: { receivables: seesKhata(req) ? recv.buckets : null, payables: seesVendors(req) ? pay.buckets : null },
+        valueAtRisk: cost ? { total: valuation.value, ...risk } : null,
+        lowStock: cost ? low : low.map(noCost),
+        expiring: exp.map(x => ({ ...x, tier: x.daysLeft < 0 ? 'expired' : x.daysLeft <= days ? 'urgent' : 'upcoming', valueRisk: x.value })).map(x => (cost ? x : noCost(x))),
+        customers: seesKhata(req) ? recv.parties : null, suppliers: seesVendors(req) ? pay.parties : null,
     });
 });
 
@@ -337,7 +361,7 @@ async function returnsOf(t, saleIds) {
     return by;
 }
 const pctOf = (part, whole) => (whole ? Math.round((part / whole) * 1000) / 10 : 0);
-router.get('/bill-profit', VIEW, async (req, res) => {
+router.get('/bill-profit', VIEW, COST, async (req, res) => {
     const t = req.user.tenantId;
     const r = await reports.rangeFor(t, req.query);
     const q = String(req.query.q || '').trim().toLowerCase().slice(0, 80);
@@ -357,7 +381,7 @@ router.get('/bill-profit', VIEW, async (req, res) => {
         bills, more: sales.length === 5000 });
 });
 // one bill, product by product: quantity, purchase price, selling price, profit (returns taken off each line)
-router.get('/bill-profit/:id', VIEW, async (req, res) => {
+router.get('/bill-profit/:id', VIEW, COST, async (req, res) => {
     const t = req.user.tenantId;
     const s = await prisma.sale.findFirst({ where: { id: req.params.id, tenantId: t, deletedAt: null }, include: { items: { where: { deletedAt: null }, orderBy: { createdAt: 'asc' } } } });
     if (!s) throw new HttpError(404, 'Bill not found.');
@@ -390,7 +414,7 @@ router.get('/bill-profit/:id', VIEW, async (req, res) => {
 
 // ── vendor report (the Android app's "Vendor Reports"): per vendor, within the period, what was bought, returned and
 // paid, and what is owed now. Vendor khata: credit = we owe more (purchase), debit = we owe less (payment, return).
-router.get('/vendors', VIEW, async (req, res) => {
+router.get('/vendors', VIEW, VENDORS, async (req, res) => {
     const t = req.user.tenantId;
     const r = await reports.rangeFor(t, req.query);
     const vendors = await prisma.party.findMany({ where: { tenantId: t, type: 'VENDOR', deletedAt: null }, select: { id: true, name: true, phone: true, contactPerson: true, city: true }, orderBy: { name: 'asc' } });
@@ -428,6 +452,7 @@ router.get('/vendors', VIEW, async (req, res) => {
 router.get('/parties', VIEW, async (req, res) => {
     const t = req.user.tenantId;
     const type = String(req.query.type || '').toUpperCase() === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
+    if (type === 'VENDOR' ? !seesVendors(req) : !seesKhata(req)) throw new HttpError(403, type === 'VENDOR' ? 'You do not have permission to see vendor details and balances. Ask the shop owner.' : 'You do not have permission to see customer balances (udhaar). Ask the shop owner.');
     const vendor = type === 'VENDOR';
     const r = await reports.rangeFor(t, req.query);
     const parties = await prisma.party.findMany({ where: { tenantId: t, type, deletedAt: null }, orderBy: { name: 'asc' } });
@@ -480,12 +505,21 @@ router.get('/payments', VIEW, async (req, res) => {
         prisma.payment.groupBy({ by: ['direction', 'method'], where: { tenantId: t, deletedAt: null, date: within(r) }, _sum: { amount: true } }),
     ]);
     const typeOf = Object.fromEntries(parties.map(p => [p.id, p.type]));
+    const hidden = new Set([...(seesKhata(req) ? [] : ['CUSTOMER']), ...(seesVendors(req) ? [] : ['VENDOR'])]);
+    let groups = all;
+    if (hidden.size) {
+        // the totals without the hidden parties' payments: grouped by party as well, then those parties left out
+        groups = await prisma.payment.groupBy({ by: ['direction', 'method', 'partyId'], where: { tenantId: t, deletedAt: null, date: within(r) }, _sum: { amount: true } });
+        const ids = [...new Set(groups.map(g => g.partyId).filter(id => id && !typeOf[id]))];
+        for (let i = 0; i < ids.length; i += 500) for (const p of await prisma.party.findMany({ where: { tenantId: t, id: { in: ids.slice(i, i + 500) } }, select: { id: true, type: true } })) typeOf[p.id] = p.type;
+        groups = groups.filter(g => !(g.partyId && hidden.has(typeOf[g.partyId])));
+    }
     const tot = { cashIn: 0, onlineIn: 0, cashOut: 0, onlineOut: 0 };
-    for (const g of all) tot[`${g.method === 'CASH' ? 'cash' : 'online'}${g.direction === 'IN' ? 'In' : 'Out'}`] += N(g._sum.amount);
+    for (const g of groups) tot[`${g.method === 'CASH' ? 'cash' : 'online'}${g.direction === 'IN' ? 'In' : 'Out'}`] += N(g._sum.amount);
     res.json({
-        range: rangeView(r),
+        range: rangeView(r), hiddenParties: [...hidden],
         totals: { ...tot, in: tot.cashIn + tot.onlineIn, out: tot.cashOut + tot.onlineOut, net: tot.cashIn + tot.onlineIn - tot.cashOut - tot.onlineOut },
-        rows: list.map(p => ({ id: p.id, number: p.number, date: p.date, direction: p.direction, partyId: p.partyId, partyName: p.partyName, partyType: p.partyId ? typeOf[p.partyId] || '' : '',
+        rows: list.filter(p => !(p.partyId && hidden.has(typeOf[p.partyId]))).map(p => ({ id: p.id, number: p.number, date: p.date, direction: p.direction, partyId: p.partyId, partyName: p.partyName, partyType: p.partyId ? typeOf[p.partyId] || '' : '',
             method: p.method, mode: p.method === 'CASH' ? 'CASH' : 'ONLINE', amount: N(p.amount), reference: p.reference, note: p.note, photos: photos.filter(a => a.refId === p.id).map(a => ({ id: a.id, kind: a.kind })) })),
     });
 });
@@ -504,7 +538,7 @@ router.get('/location-stock', VIEW, async (req, res) => {
         prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where: { ...where, date: within(r), qty: { gt: 0 } }, _sum: { qty: true } }),
         prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where: { ...where, date: within(r), qty: { lt: 0 } }, _sum: { qty: true } }),
         prisma.stockMovement.groupBy({ by: ['productId', 'locationId'], where, _sum: { qty: true } }),
-        prisma.product.findMany({ where: { tenantId: t, deletedAt: null, type: { notIn: ['SERVICE', 'VARIANT'] } }, select: { id: true, name: true, reorderLevel: true, baseUnitId: true } }),
+        prisma.product.findMany({ where: { tenantId: t, deletedAt: null, type: { notIn: ['SERVICE', 'VARIANT'] } }, select: { id: true, name: true, stockAlert: true, stockAlertOn: true, baseUnitId: true } }),
     ]);
     const units = Object.fromEntries((await prisma.unit.findMany({ where: { tenantId: t }, select: { id: true, shortCode: true } })).map(u => [u.id, u.shortCode]));
     const key = (p, l) => `${p}|${l || ''}`;
@@ -516,7 +550,7 @@ router.get('/location-stock', VIEW, async (req, res) => {
     // the shop counter is listed only when asked for, or for products that are kept in godowns too
     const rows = [...m.values()].filter(x => prod[x.productId] && (x.opening || x.in || x.out || x.current)).map(x => {
         const p = prod[x.productId];
-        return { ...x, name: p.name, unit: units[p.baseUnitId] || '', place: placeName(x.locationId), status: x.current <= 0 ? 'OUT' : p.reorderLevel > 0 && x.current <= p.reorderLevel ? 'LOW' : 'OK' };
+        return { ...x, name: p.name, unit: units[p.baseUnitId] || '', place: placeName(x.locationId), status: x.current <= 0 ? 'OUT' : reports.alertLevel(p) > 0 && x.current <= reports.alertLevel(p) ? 'LOW' : 'OK' };
     }).filter(x => at !== 'ALL' || x.locationId).sort((a, b) => a.place.localeCompare(b.place) || a.name.localeCompare(b.name));
     res.json({ range: rangeView(r), at, locations: locs.map(l => ({ id: l.id, kind: l.kind, name: l.name, address: l.address, city: l.city })), rows });
 });

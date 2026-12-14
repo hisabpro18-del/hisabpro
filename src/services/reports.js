@@ -53,12 +53,13 @@ function previousOf(r) {
 async function profitAndLoss(tenantId, { from, to }, db = prisma) {
     const date = within({ from, to });
     const [s, r, restocked, exp] = await Promise.all([
-        db.sale.aggregate({ where: { tenantId, deletedAt: null, date }, _sum: { subtotal: true, discount: true, tax: true, total: true, costTotal: true }, _count: { _all: true } }),
+        db.sale.aggregate({ where: { tenantId, deletedAt: null, date }, _sum: { subtotal: true, discount: true, roundOff: true, tax: true, total: true, costTotal: true }, _count: { _all: true } }),
         db.saleReturn.aggregate({ where: { tenantId, deletedAt: null, date }, _sum: { total: true, tax: true }, _count: { _all: true } }),
         db.saleReturnItem.findMany({ where: { tenantId, deletedAt: null, restock: true, ret: { is: { deletedAt: null, date } } }, select: { cost: true, baseQty: true } }),
         db.expense.groupBy({ by: ['categoryName'], where: { tenantId, deletedAt: null, date }, _sum: { amount: true } }),
     ]);
-    const grossSales = N(s._sum.subtotal), discounts = N(s._sum.discount), saleTax = N(s._sum.tax), salesTotal = N(s._sum.total);
+    // the POS round off (negative) is reported with the discounts, so gross − discounts − returns = revenue
+    const grossSales = N(s._sum.subtotal), discounts = N(s._sum.discount) - N(s._sum.roundOff), saleTax = N(s._sum.tax), salesTotal = N(s._sum.total);
     const returnsTotal = N(r._sum.total), returnsTax = N(r._sum.tax);
     const returns = returnsTotal - returnsTax;
     const revenue = salesTotal - saleTax - returns;
@@ -79,7 +80,7 @@ async function dailySeries(tenantId, range, { tz } = {}, db = prisma) {
     if (!tz) tz = range.tz || (await settings.get(tenantId, 'localization', db)).timezone || 'Asia/Karachi';
     const date = within(range);
     const [sales, rets, restocked, exps] = await Promise.all([
-        db.sale.findMany({ where: { tenantId, deletedAt: null, date }, select: { date: true, subtotal: true, discount: true, tax: true, total: true, due: true, costTotal: true } }),
+        db.sale.findMany({ where: { tenantId, deletedAt: null, date }, select: { date: true, subtotal: true, discount: true, roundOff: true, tax: true, total: true, due: true, costTotal: true } }),
         db.saleReturn.findMany({ where: { tenantId, deletedAt: null, date }, select: { date: true, total: true, tax: true } }),
         db.saleReturnItem.findMany({ where: { tenantId, deletedAt: null, restock: true, ret: { is: { deletedAt: null, date } } }, select: { cost: true, baseQty: true, ret: { select: { date: true } } } }),
         db.expense.findMany({ where: { tenantId, deletedAt: null, date }, select: { date: true, amount: true } }),
@@ -88,7 +89,7 @@ async function dailySeries(tenantId, range, { tz } = {}, db = prisma) {
     if (!days) { days = []; for (let d = range.fromDay; d <= range.toDay && days.length < 1100; d = dates.addDays(d, 1)) days.push(d); }
     const map = new Map(days.map(d => [d, { day: d, count: 0, subtotal: 0, discount: 0, tax: 0, total: 0, due: 0, cost: 0, returns: 0, returnsTax: 0, returnCost: 0, expenses: 0 }]));
     const at = d => { const k = dates.ymd(d, tz); if (!map.has(k)) map.set(k, { day: k, count: 0, subtotal: 0, discount: 0, tax: 0, total: 0, due: 0, cost: 0, returns: 0, returnsTax: 0, returnCost: 0, expenses: 0 }); return map.get(k); };
-    for (const s of sales) { const o = at(s.date); o.count++; o.subtotal += N(s.subtotal); o.discount += N(s.discount); o.tax += N(s.tax); o.total += N(s.total); o.due += N(s.due); o.cost += N(s.costTotal); }
+    for (const s of sales) { const o = at(s.date); o.count++; o.subtotal += N(s.subtotal); o.discount += N(s.discount) - N(s.roundOff); o.tax += N(s.tax); o.total += N(s.total); o.due += N(s.due); o.cost += N(s.costTotal); }
     for (const r of rets) { const o = at(r.date); o.returns += N(r.total); o.returnsTax += N(r.tax); }
     for (const i of restocked) at(i.ret.date).returnCost += costOf(i.cost, i.baseQty);
     for (const e of exps) at(e.date).expenses += N(e.amount);
@@ -155,7 +156,9 @@ async function stockValuation(tenantId, db = prisma) {
         return {
             id: p.id, name: p.name, sku: p.sku, type: p.type, parentId: p.parentId, active: p.active, categoryId: p.categoryId, category: (p.categoryId && cMap[p.categoryId]) || '',
             unit: (p.baseUnitId && uMap[p.baseUnitId]) || '', stock: qty, cost, retailPrice: retail, value: Calc.round(Math.max(qty, 0) * cost), retailValue: Calc.round(Math.max(qty, 0) * retail),
-            reorderLevel: p.reorderLevel, expiryDate: p.expiryDate,
+            // the low-stock alert quantity the user set (0 = no alert: not set, or switched off); reorderLevel keeps its
+            // old name for the reports that read it
+            reorderLevel: alertLevel(p), stockAlert: p.stockAlert === undefined ? null : p.stockAlert, stockAlertOn: p.stockAlertOn !== false, expiryDate: p.expiryDate,
         };
     });
     const cat = new Map();
@@ -171,6 +174,9 @@ async function stockValuation(tenantId, db = prisma) {
     };
 }
 
+// Low stock alert (manual): only a product whose alert quantity the user entered, and has not switched off, is ever
+// low; there is no automatic quantity (products made before 1.0.11 kept theirs unless it was the old default 10).
+const alertLevel = p => (p.stockAlertOn !== false && p.stockAlert !== null && p.stockAlert !== undefined && Number(p.stockAlert) > 0 ? Number(p.stockAlert) : 0);
 const stockStatus = r => (r.stock <= 0 ? 'Out of stock' : 'Low stock');
 // stock ≤ reorder level (reorder level > 0), active products only; restock capital = (reorder level − stock) × cost
 async function lowStock(tenantId, { valuation } = {}, db = prisma) {
@@ -263,6 +269,6 @@ function deltas(cur, prev, keys) { return Object.fromEntries(keys.map(k => [k, d
 module.exports = {
     PRESETS, BUCKETS, rangeFor, previousOf, delta, deltas, pct,
     profitAndLoss, dailySeries, productSales, byCategory,
-    stockValuation, lowStock, expiring, stockStatus,
+    stockValuation, lowStock, expiring, stockStatus, alertLevel,
     receivables, payables, partyDues, cashAndBank, purchaseSummary,
 };

@@ -703,7 +703,7 @@ function printSlip(s, emp) {
     ui.print(html`<div class="receipt a4" style="padding:4mm 2mm">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:2px solid #000;padding-bottom:10px;margin-bottom:12px">
           <div style="display:flex;gap:10px;align-items:center">${co.logo ? html`<img src="${co.logo}" style="height:48px;width:auto" alt="">` : ''}
-            <div><div style="font-size:18px;font-weight:700">${co.name || HP.session.tenant.name}</div>${co.address ? html`<div>${co.address}</div>` : ''}${co.phone ? html`<div>${co.phone}</div>` : ''}${co.taxId ? html`<div>NTN: ${co.taxId}</div>` : ''}</div></div>
+            <div><div style="font-size:18px;font-weight:700">${co.name || HP.session.tenant.name}</div>${co.address ? html`<div>${co.address}</div>` : ''}${co.phone ? html`<div>${co.phone}</div>` : ''}${co.taxId && ((HP.session.settings || {}).receipt || {}).showTaxId !== false ? html`<div>NTN: ${co.taxId}</div>` : ''}</div></div>
           <div style="text-align:right"><div style="font-size:20px;font-weight:700;letter-spacing:3px">PAYSLIP</div><div style="font-weight:600">${monthName(s.month)}</div>
             <div style="font-size:11px">${s.status === 'PAID' ? `Paid on ${fmt.date(s.paidAt)}${s.accountName ? ' · ' + s.accountName : ''}` : 'DRAFT — not paid yet'}</div></div></div>
         <table style="width:100%;margin-bottom:12px;${box}"><tbody>

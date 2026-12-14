@@ -5,7 +5,7 @@ const { html, raw, icon, api, ui, fmt, t } = HP;
 const STATUS = { PAID: ['Paid', 'good'], PARTIAL: ['Partial', 'warn'], DUE: ['Due', 'bad'], RETURNED: ['Returned', 'gray'] };
 const statusBadge = s => ui.badge(...(STATUS[s] || [s, 'gray']));
 const typeLabel = { CASH: 'Cash', BANK: 'Bank', WALLET: 'Wallet' };
-const accountLabel = a => `${a.name} (${typeLabel[a.type] || a.type}) — ${fmt.money(a.balance)}`;
+const accountLabel = a => `${a.name} (${typeLabel[a.type] || a.type})${a.balance !== undefined && a.balance !== null ? ' — ' + fmt.money(a.balance) : ''}`; // the balance only for finance users
 const searchIcon = () => html`<span class="pointer-events-none absolute inset-y-0 start-3 flex items-center text-muted">${icon('search')}</span>`;
 
 // a plain table (no card around it) for use inside cards
@@ -23,7 +23,7 @@ const accountOptions = (accounts, method, selected = '') => html`<option value="
 function companyHead(title, number, date) {
     const c = (HP.session.settings && HP.session.settings.company) || {};
     return html`<div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #000;padding-bottom:8px;margin-bottom:12px">
-        <div><div style="font-size:18px;font-weight:700">${c.name || HP.session.tenant.name}</div><div>${c.address || ''}</div><div>${[c.phone, c.email].filter(Boolean).join(' · ')}</div>${c.taxId ? html`<div>NTN: ${c.taxId}</div>` : ''}</div>
+        <div><div style="font-size:18px;font-weight:700">${c.name || HP.session.tenant.name}</div><div>${c.address || ''}</div><div>${[c.phone, c.email].filter(Boolean).join(' · ')}</div>${c.taxId && ((HP.session.settings && HP.session.settings.receipt) || {}).showTaxId !== false ? html`<div>NTN: ${c.taxId}</div>` : ''}</div>
         <div style="text-align:right"><div style="font-size:16px;font-weight:700">${title}</div><div>${number}</div><div>${fmt.date(date)}</div></div></div>`;
 }
 const cell = 'border:1px solid #999;padding:4px 6px;text-align:left';
@@ -177,10 +177,10 @@ async function purchaseDrawer(onDone, { productId, purchase } = {}) {
             const vInput = form.querySelector('[data-vendor]');
             const vac = ui.autocomplete(vInput, {
                 search: async q2 => vendors.filter(v => (v.name + ' ' + v.contactPerson + ' ' + v.phone).toLowerCase().includes(q2.toLowerCase())).slice(0, 15)
-                    .map(v => ({ id: v.id, label: v.name, sub: [v.contactPerson, v.phone, `Payable ${fmt.money(v.balance)}`].filter(Boolean).join(' · '), v })),
+                    .map(v => ({ id: v.id, label: v.name, sub: [v.contactPerson, v.phone, v.balance !== undefined && v.balance !== null ? `Payable ${fmt.money(v.balance)}` : ''].filter(Boolean).join(' · '), v })),
                 onPick: it => setVendor(it.v),
             });
-            function setVendor(v) { vendor = v; vInput.value = v.name; form.querySelector('[data-vendor-info]').innerHTML = String(html`Current payable: <b class="${v.balance > 0 ? 'text-bad' : ''}">${fmt.money(v.balance)}</b>${v.paymentTerms ? ` · ${v.paymentTerms.replace(/_/g, ' ')}` : ''}`); recalc(); }
+            function setVendor(v) { vendor = v; vInput.value = v.name; const known = v.balance !== undefined && v.balance !== null; form.querySelector('[data-vendor-info]').innerHTML = String(html`${known ? html`Current payable: <b class="${v.balance > 0 ? 'text-bad' : ''}">${fmt.money(v.balance)}</b>` : ''}${v.paymentTerms ? `${known ? ' · ' : ''}${v.paymentTerms.replace(/_/g, ' ')}` : ''}`); recalc(); }
             vInput.addEventListener('input', () => { if (vendor && vInput.value !== vendor.name) { vendor = null; form.querySelector('[data-vendor-info]').textContent = ''; recalc(); } });
 
             const unitsOf = p => {
@@ -213,16 +213,17 @@ async function purchaseDrawer(onDone, { productId, purchase } = {}) {
                     const us = unitsOf(p);
                     sel.innerHTML = String(html`${us.map(u => html`<option value="${u.id}" data-factor="${u.factor}">${u.name}</option>`)}`);
                     sel.disabled = us.length < 2;
-                    row.querySelector('[data-cost]').value = fmt.rupees(p.cost);
+                    row.querySelector('[data-cost]').value = p.cost === undefined ? '' : fmt.rupees(p.cost); // no cost without cost.view
                     if (!row.querySelector('[data-qty]').value) row.querySelector('[data-qty]').value = p.type === 'SERIAL' ? '' : 1;
                     row.querySelector('[data-serial-box]').classList.toggle('hidden', p.type !== 'SERIAL');
-                    row.querySelector('[data-line-info]').textContent = `In stock: ${fmt.qty(p.stock)} ${p.baseUnit || ''} · current cost ${fmt.money(p.cost)} per ${p.baseUnit || 'unit'}`;
+                    row.querySelector('[data-line-info]').textContent = `In stock: ${fmt.qty(p.stock)} ${p.baseUnit || ''}${p.cost === undefined ? '' : ` · current cost ${fmt.money(p.cost)} per ${p.baseUnit || 'unit'}`}`;
                     recalc();
                     if (!quiet) (p.type === 'SERIAL' ? row.querySelector('[data-serials]') : row.querySelector('[data-qty]')).focus();
                 };
+                // every word typed must be found (name, SKU, barcode, formula, variant): "juice mango" finds "Juice (Mango)"
                 line.ac = ui.autocomplete(input, {
-                    search: async q2 => products.filter(p => (p.name + ' ' + p.sku + ' ' + p.barcode + ' ' + p.formula).toLowerCase().includes(q2.toLowerCase())).slice(0, 20)
-                        .map(p => ({ id: p.id, label: p.name, sub: `${p.sku || p.barcode || ''}${p.sku || p.barcode ? ' · ' : ''}stock ${fmt.qty(p.stock)} ${p.baseUnit || ''} · cost ${fmt.money(p.cost)}`, p })),
+                    search: async q2 => { const words = q2.toLowerCase().split(/\s+/).filter(Boolean); return products.filter(p => { const hay = [p.name, p.sku, p.barcode, p.formula, p.variantLabel].join(' ').toLowerCase(); return words.every(w => hay.includes(w)); }).slice(0, 20)
+                        .map(p => ({ id: p.id, label: p.name, sub: `${p.sku || p.barcode || ''}${p.sku || p.barcode ? ' · ' : ''}stock ${fmt.qty(p.stock)} ${p.baseUnit || ''}${p.cost === undefined ? '' : ` · cost ${fmt.money(p.cost)}`}`, p })); },
                     onPick: it => pick(it.p),
                     onEnter: code => { const p = code && products.find(x => x.barcode && x.barcode === code); if (p) { pick(p); return true; } return false; },
                 });
@@ -249,7 +250,7 @@ async function purchaseDrawer(onDone, { productId, purchase } = {}) {
                 if (!e.target.matches('[data-unit]')) return;
                 const line = lines.find(l => String(l.key) === e.target.closest('[data-line]').dataset.line);
                 const f = Number(e.target.selectedOptions[0].dataset.factor) || 1;
-                if (line && line.product) line.row.querySelector('[data-cost]').value = fmt.rupees(Math.round(line.product.cost / f));
+                if (line && line.product && line.product.cost !== undefined) line.row.querySelector('[data-cost]').value = fmt.rupees(Math.round(line.product.cost / f));
                 recalc();
             });
             box.addEventListener('click', e => { const b = e.target.closest('[data-remove]'); if (b) removeLine(Number(b.closest('[data-line]').dataset.line)); });

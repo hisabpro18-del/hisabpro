@@ -14,6 +14,23 @@ const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${
 const dayLabel = d => new Date(d + 'T12:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 const ymdDate = d => (d ? fmt.ymd(d) : '—');
 const has = k => Perms.has(HP.session, k);
+// cost prices and profit: only with "View cost price & profit" (the server leaves them out too); Print / CSV only with
+// "CSV / Excel / PDF export"
+const C = () => has('cost.view');
+const canExport = () => has('data.export');
+// customers' udhaar balances: khata.view; what is owed to vendors: vendors.manage (the server leaves them out too)
+const K = () => has('khata.view');
+const V = () => has('vendors.manage');
+const lockedPage = (el, title, text) => ui.mount(el, ui.empty({ iconName: 'lock', title: t(title), text: t(text) }));
+const NO_COST = 'You do not have permission to see cost prices and profit. Ask the shop owner.';
+// a table without its cost / profit columns (tb.cost = their indexes) for a user who may not see them
+function costless(tb) {
+    if (!tb || !tb.cost || !tb.cost.length || C()) return tb;
+    const keep = tb.header.map((h, i) => i).filter(i => !tb.cost.includes(i));
+    const at = i => keep.indexOf(i);
+    return { ...tb, header: keep.map(i => tb.header[i]), rows: tb.rows.map(r => keep.map(i => r[i])), money: (tb.money || []).filter(i => keep.includes(i)).map(at),
+        status: tb.status !== undefined ? at(tb.status) : undefined, balance: tb.balance !== undefined ? at(tb.balance) : undefined, cost: [] };
+}
 
 let CHARTS = [];
 const mk = (canvas, cfg) => { if (!canvas) return null; const c = ui.chart(canvas, cfg); if (c) CHARTS.push(c); return c; };
@@ -104,6 +121,8 @@ const SUBS = {
     financial: [['pl', 'Profit & Loss'], ['networth', 'Business Net Worth'], ['khata', 'Customer Ledger (Khata)'], ['aging', 'Aging Report'], ['suppliers', 'Supplier Payables']],
     tax: [['fbr', 'FBR / Sales Tax'], ['voided', 'Voided / Deleted Bills']],
 };
+const SUB_OK = { purchases: { payables: V }, financial: { pl: C, khata: K, aging: () => K() || V(), suppliers: V } };
+const subsOf = tab => SUBS[tab].filter(([v]) => !(SUB_OK[tab] && SUB_OK[tab][v]) || SUB_OK[tab][v]());
 const dailyRows = (d, key = 'count') => (d.range.days <= 62 ? d.daily : d.daily.filter(x => x[key]));
 
 // each view returns { body, draw(el), title, kpis: [[label, value]], tables: [{ title, header, rows, money: [idx] }] }
@@ -156,13 +175,13 @@ const VIEWS = {
             return {
                 title: 'Category-wise Sales',
                 kpis: [['Categories', d.categories.length], ['Net revenue', M(total)]],
-                body: html`<div class="grid gap-6 lg:grid-cols-2">${card('Revenue by Category', 'Share of net revenue for the selected period', list.length ? html`<div class="flex flex-wrap items-center gap-6" style="min-height:260px"><div class="relative h-[200px] w-[200px] shrink-0"><canvas data-chart="cats"></canvas></div>${legendRows(list.slice(0, 8).map((c, i) => ({ label: c.name, value: c.revenue, color: ui.PALETTE[i % 10] })), total)}</div>` : emptyBox('No sales in this period', 260))}
-                    ${card('Gross Profit by Category', 'Revenue − cost of goods sold', list.length ? canvasBox('catProfit', 260) : emptyBox('No sales in this period', 260))}</div>`,
+                body: html`<div class="grid gap-6 ${C() ? 'lg:grid-cols-2' : ''}">${card('Revenue by Category', 'Share of net revenue for the selected period', list.length ? html`<div class="flex flex-wrap items-center gap-6" style="min-height:260px"><div class="relative h-[200px] w-[200px] shrink-0"><canvas data-chart="cats"></canvas></div>${legendRows(list.slice(0, 8).map((c, i) => ({ label: c.name, value: c.revenue, color: ui.PALETTE[i % 10] })), total)}</div>` : emptyBox('No sales in this period', 260))}
+                    ${C() ? card('Gross Profit by Category', 'Revenue − cost of goods sold', list.length ? canvasBox('catProfit', 260) : emptyBox('No sales in this period', 260)) : ''}</div>`,
                 draw(el) {
                     donutChart(el.querySelector('[data-chart=cats]'), list.slice(0, 8).map(c => c.name), list.slice(0, 8).map(c => c.revenue), ui.PALETTE);
                     barChart(el.querySelector('[data-chart=catProfit]'), list.slice(0, 8).map(c => c.name), [{ label: 'Gross profit', data: list.slice(0, 8).map(c => c.netProfit), color: '#10b981' }]);
                 },
-                tables: [{ header: ['Category', 'Products', 'Qty', 'Revenue', 'COGS', 'Gross Profit', 'Margin', 'Share'], money: [3, 4, 5], show: true,
+                tables: [{ header: ['Category', 'Products', 'Qty', 'Revenue', 'COGS', 'Gross Profit', 'Margin', 'Share'], money: [3, 4, 5], cost: [4, 5, 6], show: true,
                     rows: d.categories.map(c => [c.name, c.products, fmt.qty(c.qty), c.revenue, c.cogs, c.netProfit, fmt.pct(c.margin), fmt.pct(total ? (c.revenue / total) * 100 : 0)]) }],
             };
         },
@@ -213,46 +232,46 @@ const VIEWS = {
             const shades = ['#4f46e5', '#6366f1', '#818cf8', '#a5b4fc', '#c7d2fe', '#e0e7ff'];
             return {
                 title: 'Inventory — Analytics Overview', range: false,
-                kpis: [['Stock valuation', M(d.kpis.value)], ['Active products', d.kpis.activeProducts], ['Total units', fmt.qty(d.kpis.units)], ['Low stock alerts', d.kpis.lowStock]],
+                kpis: [C() ? ['Stock valuation', M(d.kpis.value)] : ['Stock at retail', M(d.kpis.retailValue)], ['Active products', d.kpis.activeProducts], ['Total units', fmt.qty(d.kpis.units)], ['Low stock alerts', d.kpis.lowStock]],
                 body: html`${kpiRow([
-                    kpi({ label: 'Stock Valuation', value: M(d.kpis.value), tone: 'good', iconName: 'wallet', sub: `Total ${fmt.sym()} locked in warehouse` }),
+                    C() ? kpi({ label: 'Stock Valuation', value: M(d.kpis.value), tone: 'good', iconName: 'wallet', sub: `Total ${fmt.sym()} locked in warehouse` }) : kpi({ label: 'Stock at Retail', value: M(d.kpis.retailValue), tone: 'accent', iconName: 'tag' }),
                     kpi({ label: 'Active Products', value: d.kpis.activeProducts, tone: 'accent', iconName: 'box' }),
                     kpi({ label: 'Total Units', value: fmt.qty(d.kpis.units), tone: 'accent', iconName: 'layers' }),
                     kpi({ label: 'Low Stock Alerts', value: d.kpis.lowStock, tone: 'warn', iconName: 'alert' }),
-                ])}<div class="mt-6">${card('Stock Valuation by Category', 'Warehouse value distribution', cats.some(c => c.value) ? canvasBox('cat', 280) : emptyBox('No stock value yet', 280))}</div>`,
+                ])}${C() ? html`<div class="mt-6">${card('Stock Valuation by Category', 'Warehouse value distribution', cats.some(c => c.value) ? canvasBox('cat', 280) : emptyBox('No stock value yet', 280))}</div>` : ''}`,
                 draw(el) { barChart(el.querySelector('[data-chart=cat]'), cats.map(c => c.name), [{ label: 'Stock value', data: cats.map(c => c.value), colors: shades }]); },
                 tables: [
-                    { title: 'Low Stock Alerts', header: ['Product', 'SKU', 'Stock', 'Reorder Level', 'Unit', 'Status'], money: [], show: true, empty: 'Every product is above its reorder level.', status: 5,
+                    { title: 'Low Stock Alerts', header: ['Product', 'SKU', 'Stock', 'Alert Qty', 'Unit', 'Status'], money: [], show: true, empty: 'No product is at or below its low stock alert.', status: 5,
                         rows: d.lowStock.map(x => [x.name, x.sku || '—', fmt.qty(x.stock), fmt.qty(x.reorderLevel), x.unit || '—', x.status]) },
-                    { title: 'Full Stock Register', header: ['Product', 'SKU', 'Category', 'Stock', 'Unit', 'Cost', 'Value', 'Reorder'], money: [5, 6], show: true, empty: 'No products yet.',
-                        rows: d.register.map(x => [x.name, x.sku || '—', x.category || 'Other', fmt.qty(x.stock), x.unit || '—', x.cost, x.value, fmt.qty(x.reorderLevel)]) },
+                    { title: 'Full Stock Register', header: ['Product', 'SKU', 'Category', 'Stock', 'Unit', 'Cost', 'Value', 'Alert Qty'], money: [5, 6], cost: [5, 6], show: true, empty: 'No products yet.',
+                        rows: d.register.map(x => [x.name, x.sku || '—', x.category || 'Other', fmt.qty(x.stock), x.unit || '—', x.cost, x.value, x.reorderLevel ? fmt.qty(x.reorderLevel) : '—']) },
                 ],
             };
         },
         stock(d) {
             return {
                 title: 'Current Stock & Value', range: false,
-                kpis: [['Stock at cost', M(d.kpis.value)], ['Stock at retail', M(d.kpis.retailValue)], ['Potential margin', M(d.kpis.retailValue - d.kpis.value)]],
-                body: kpiRow([
+                kpis: C() ? [['Stock at cost', M(d.kpis.value)], ['Stock at retail', M(d.kpis.retailValue)], ['Potential margin', M(d.kpis.retailValue - d.kpis.value)]] : [['Stock at retail', M(d.kpis.retailValue)]],
+                body: C() ? kpiRow([
                     kpi({ label: 'Stock at Cost', value: M(d.kpis.value), tone: 'good', iconName: 'wallet' }),
                     kpi({ label: 'Stock at Retail', value: M(d.kpis.retailValue), tone: 'accent', iconName: 'tag' }),
                     kpi({ label: 'Potential Margin', value: M(d.kpis.retailValue - d.kpis.value), tone: signTone(d.kpis.retailValue - d.kpis.value) === 'text-bad' ? 'bad' : 'good', iconName: 'trending', sub: 'Retail value − cost value' }),
-                ], 3),
-                tables: [{ header: ['Product', 'SKU', 'Category', 'Stock', 'Unit', 'Cost', 'Value', 'Retail Price', 'Retail Value'], money: [5, 6, 7, 8], show: true, empty: 'No products yet.',
+                ], 3) : kpiRow([kpi({ label: 'Stock at Retail', value: M(d.kpis.retailValue), tone: 'accent', iconName: 'tag' }), kpi({ label: 'Total Units', value: fmt.qty(d.kpis.units), tone: 'accent', iconName: 'layers' })], 3),
+                tables: [{ header: ['Product', 'SKU', 'Category', 'Stock', 'Unit', 'Cost', 'Value', 'Retail Price', 'Retail Value'], money: [5, 6, 7, 8], cost: [5, 6], show: true, empty: 'No products yet.',
                     rows: d.register.map(x => [x.name, x.sku || '—', x.category || 'Other', fmt.qty(x.stock), x.unit || '—', x.cost, x.value, x.retailPrice, x.retailValue]) }],
             };
         },
         low(d) {
-            const out = d.lowStock.filter(x => x.stock <= 0).length, capital = d.lowStock.reduce((a, x) => a + x.restockCapital, 0);
+            const out = d.lowStock.filter(x => x.stock <= 0).length, capital = d.lowStock.reduce((a, x) => a + (x.restockCapital || 0), 0);
             return {
                 title: 'Low-Stock Report', range: false,
-                kpis: [['Low stock items', d.lowStock.length], ['Out of stock', out], ['Restock capital', M(capital)]],
-                body: kpiRow([
+                kpis: [['Low stock items', d.lowStock.length], ['Out of stock', out], ...(C() ? [['Restock capital', M(capital)]] : [])],
+                body: html`${kpiRow([
                     kpi({ label: 'Low Stock Items', value: d.lowStock.length, tone: 'warn', iconName: 'alert' }),
                     kpi({ label: 'Out of Stock', value: out, tone: out ? 'bad' : 'ink', iconName: 'box' }),
-                    kpi({ label: 'Restock Capital', value: M(capital), tone: 'accent', iconName: 'wallet', sub: '(Reorder level − stock) × cost' }),
-                ], 3),
-                tables: [{ header: ['Product', 'SKU', 'Stock', 'Reorder Level', 'Unit', 'Restock Qty', 'Restock Capital', 'Status'], money: [6], show: true, status: 7, empty: 'Every product is above its reorder level.',
+                    C() ? kpi({ label: 'Restock Capital', value: M(capital), tone: 'accent', iconName: 'wallet', sub: '(Alert qty − stock) × cost' }) : '',
+                ], 3)}<div class="mt-3 text-xs text-muted">${t('Only products with a low stock alert quantity are listed.')} <a href="/stock-price/low-stock" data-link class="text-accent hover:underline">${t('Set alerts in Stock & Price › Low Stock Alert')}</a></div>`,
+                tables: [{ header: ['Product', 'SKU', 'Stock', 'Alert Qty', 'Unit', 'Restock Qty', 'Restock Capital', 'Status'], money: [6], cost: [6], show: true, status: 7, empty: 'No product is at or below its low stock alert.',
                     rows: d.lowStock.map(x => [x.name, x.sku || '—', fmt.qty(x.stock), fmt.qty(x.reorderLevel), x.unit || '—', fmt.qty(x.restockQty), x.restockCapital, x.status]) }],
             };
         },
@@ -261,27 +280,27 @@ const VIEWS = {
             const risk = [...expired, ...soon].reduce((a, x) => a + x.value, 0);
             return {
                 title: 'Expiry Report', range: false,
-                kpis: [['Expired', expired.length], [`Expiring within ${d.reminderDays} days`, soon.length], ['Value at risk', M(risk)]],
+                kpis: [['Expired', expired.length], [`Expiring within ${d.reminderDays} days`, soon.length], ...(C() ? [['Value at risk', M(risk)]] : [])],
                 body: kpiRow([
                     kpi({ label: 'Expired', value: expired.length, tone: expired.length ? 'bad' : 'ink', iconName: 'alert' }),
                     kpi({ label: `Expiring within ${d.reminderDays} days`, value: soon.length, tone: 'warn', iconName: 'clock', sub: 'Window from Settings › Localization' }),
-                    kpi({ label: 'Value at Risk', value: M(risk), tone: 'bad', iconName: 'wallet', sub: 'Stock × cost of expired and expiring items' }),
+                    C() ? kpi({ label: 'Value at Risk', value: M(risk), tone: 'bad', iconName: 'wallet', sub: 'Stock × cost of expired and expiring items' }) : '',
                 ], 3),
-                tables: [{ header: ['Product', 'SKU', 'Expiry Date', 'Days Left', 'Stock', 'Value at Risk', 'Status'], money: [5], show: true, status: 6, empty: 'No products have an expiry date.',
+                tables: [{ header: ['Product', 'SKU', 'Expiry Date', 'Days Left', 'Stock', 'Value at Risk', 'Status'], money: [5], cost: [5], show: true, status: 6, empty: 'No products have an expiry date.',
                     rows: d.expiry.map(x => [x.name, x.sku || '—', x.expiryDay, x.daysLeft, fmt.qty(x.stock), x.value, x.status]) }],
             };
         },
         nonmoving(d) {
-            const value = d.nonMoving.reduce((a, x) => a + x.value, 0);
+            const value = d.nonMoving.reduce((a, x) => a + (x.value || 0), 0);
             return {
                 title: 'Non-Moving Items',
-                kpis: [['Non-moving items', d.nonMoving.length], ['Value tied up', M(value)]],
+                kpis: [['Non-moving items', d.nonMoving.length], ...(C() ? [['Value tied up', M(value)]] : [])],
                 body: html`${kpiRow([
                     kpi({ label: 'Non-Moving Items', value: d.nonMoving.length, tone: 'warn', iconName: 'pause', sub: 'In stock, not sold in the selected period' }),
-                    kpi({ label: 'Value Tied Up', value: M(value), tone: 'bad', iconName: 'wallet' }),
+                    C() ? kpi({ label: 'Value Tied Up', value: M(value), tone: 'bad', iconName: 'wallet' }) : '',
                     kpi({ label: 'Never Sold', value: d.nonMoving.filter(x => !x.lastSold).length, tone: 'ink', iconName: 'box' }),
                 ], 3)}`,
-                tables: [{ header: ['Product', 'SKU', 'Category', 'Stock', 'Unit', 'Value', 'Last Sold', 'Days Idle'], money: [5], show: true, empty: 'Every product in stock sold in this period.',
+                tables: [{ header: ['Product', 'SKU', 'Category', 'Stock', 'Unit', 'Value', 'Last Sold', 'Days Idle'], money: [5], cost: [5], show: true, empty: 'Every product in stock sold in this period.',
                     rows: d.nonMoving.map(x => [x.name, x.sku || '—', x.category || 'Other', fmt.qty(x.stock), x.unit || '—', x.value, x.lastSold ? ymdDate(x.lastSold) : 'Never', x.daysIdle === null ? '—' : x.daysIdle]) }],
             };
         },
@@ -320,13 +339,14 @@ const VIEWS = {
             return {
                 body: html`${kpiRow([
                     kpi({ label: 'Net Cashflow', value: M(c.net), tone: c.net < 0 ? 'bad' : 'good', sub: 'In − Out for selected period' }),
-                    kpi({ label: 'Receivables (Udhaar)', value: M(d.receivables.total), tone: 'accent', sub: 'Total to collect from customers' }),
-                    kpi({ label: 'Payables (To Pay)', value: M(d.payables.total), tone: 'warn', sub: 'Total owed to suppliers' }),
+                    d.receivables ? kpi({ label: 'Receivables (Udhaar)', value: M(d.receivables.total), tone: 'accent', sub: 'Total to collect from customers' }) : '',
+                    d.payables ? kpi({ label: 'Payables (To Pay)', value: M(d.payables.total), tone: 'warn', sub: 'Total owed to suppliers' }) : '',
                 ], 3)}
-                  <div class="mt-6 grid gap-6 lg:grid-cols-2">${card('Cashflow', 'Money In vs Money Out for selected period', canvasBox('flow', 260))}${card('Receivables vs Payables', 'Total udhaar to collect vs amounts owed to suppliers', canvasBox('rp', 260))}</div>`,
+                  <div class="mt-6 grid gap-6 lg:grid-cols-2">${card('Cashflow', 'Money In vs Money Out for selected period', canvasBox('flow', 260))}${d.receivables || d.payables ? card('Receivables vs Payables', 'Total udhaar to collect vs amounts owed to suppliers', canvasBox('rp', 260)) : ''}</div>`,
                 draw(el) {
                     barChart(el.querySelector('[data-chart=flow]'), ['Cashflow'], [{ label: 'Money In (Sales)', data: [c.in], color: '#10b981' }, { label: 'Money Out (Purchases + Expenses)', data: [c.out], color: '#ef4444' }], { legend: true });
-                    barChart(el.querySelector('[data-chart=rp]'), ['Receivables (Udhaar)', 'Payables (To Pay)'], [{ label: 'Balance', data: [d.receivables.total, d.payables.total], colors: ['#6366f1', '#f59e0b'] }]);
+                    const rp = [d.receivables && ['Receivables (Udhaar)', d.receivables.total, '#6366f1'], d.payables && ['Payables (To Pay)', d.payables.total, '#f59e0b']].filter(Boolean);
+                    barChart(el.querySelector('[data-chart=rp]'), rp.map(x => x[0]), [{ label: 'Balance', data: rp.map(x => x[1]), colors: rp.map(x => x[2]) }]);
                 },
             };
         },
@@ -346,16 +366,20 @@ const VIEWS = {
         },
         networth(d) {
             const n = d.netWorth;
-            const row = (l, v, cls = '') => html`<div class="flex items-center justify-between py-2.5 text-sm"><span>${l}</span><span class="tabular-nums ${cls}">${M(v)}</span></div>`;
+            // a part the user may not see (stock at cost, customers' or vendors' balances) is left out, and with it the totals
+            const row = (l, v, cls = '') => (v === null || v === undefined ? '' : html`<div class="flex items-center justify-between py-2.5 text-sm"><span>${l}</span><span class="tabular-nums ${cls}">${M(v)}</span></div>`);
+            const total = (l, v, cls = '') => html`<div class="flex items-center justify-between py-3 font-semibold ${cls}"><span>${l}</span><span class="tabular-nums">${v === null ? '—' : M(v)}</span></div>`;
+            const part = n.assets === null || n.netWorth === null;
             return {
                 title: 'Business Net Worth', range: false,
-                kpis: [['Cash & bank', M(n.cashBank)], ['Stock at cost', M(n.stockValue)], ['Receivables', M(n.receivables)], ['Total assets', M(n.assets)], ['Payables', M(n.payables)], ['Net worth', M(n.netWorth)]],
-                body: html`<div class="grid gap-6 lg:grid-cols-2">
-                    ${card('Assets', 'What the business owns today', html`<div class="divide-y divide-line-soft">${n.accounts.map(a => row(`${a.name} (${a.type.toLowerCase()})`, a.balance, signTone(a.balance)))}${row('Stock at cost', n.stockValue)}${row('Receivables (Udhaar)', n.receivables, 'text-warn')}
-                      <div class="flex items-center justify-between py-3 font-semibold"><span>Total Assets</span><span class="tabular-nums">${M(n.assets)}</span></div></div>`)}
+                kpis: [['Cash & bank', M(n.cashBank)], ...(n.stockValue !== null ? [['Stock at cost', M(n.stockValue)]] : []), ...(n.receivables !== null ? [['Receivables', M(n.receivables)]] : []),
+                    ...(n.assets !== null ? [['Total assets', M(n.assets)]] : []), ...(n.payables !== null ? [['Payables', M(n.payables)]] : []), ...(n.netWorth !== null ? [['Net worth', M(n.netWorth)]] : [])],
+                body: html`${part ? html`<div class="mb-4 flex items-center gap-2 text-sm text-muted">${icon('lock', 'w-4 h-4')}${t('Some figures need permissions you do not have, so the totals are not shown.')}</div>` : ''}<div class="grid gap-6 lg:grid-cols-2">
+                    ${card('Assets', 'What the business owns today', html`<div class="divide-y divide-line-soft">${n.accounts.map(a => row(`${a.name} (${a.type.toLowerCase()})`, a.balance, signTone(a.balance)))}${row('Stock at cost', n.stockValue)}${row('Receivables (Udhaar)', n.receivables)}
+                      ${total('Total Assets', n.assets)}</div>`)}
                     ${card('Liabilities & Net Worth', 'What the business owes, and what is left for the owner', html`<div class="divide-y divide-line-soft">${row('Payables (To Pay)', n.payables, 'text-bad')}
-                      <div class="flex items-center justify-between py-3 font-semibold"><span>Total Liabilities</span><span class="tabular-nums">${M(n.liabilities)}</span></div>
-                      <div class="flex items-center justify-between py-4 text-lg font-bold"><span>NET WORTH</span><span class="tabular-nums ${signTone(n.netWorth)}">${M(n.netWorth)}</span></div>
+                      ${total('Total Liabilities', n.liabilities)}
+                      <div class="flex items-center justify-between py-4 text-lg font-bold"><span>NET WORTH</span><span class="tabular-nums ${n.netWorth === null ? '' : signTone(n.netWorth)}">${n.netWorth === null ? '—' : M(n.netWorth)}</span></div>
                       ${row('Capital invested by the owner', n.invested)}${row('Drawings & dividends', n.withdrawn)}</div>`)}</div>`,
                 tables: [],
             };
@@ -375,13 +399,14 @@ const VIEWS = {
             const B = ['0-30', '31-60', '61-90', '90+'];
             return {
                 title: 'Aging Report', range: false,
-                kpis: [['Receivables', M(d.receivables.total)], ['Payables', M(d.payables.total)]],
+                // receivables only with khata.view, payables only with vendors.manage (each is null without it)
+                kpis: [...(d.receivables ? [['Receivables', M(d.receivables.total)]] : []), ...(d.payables ? [['Payables', M(d.payables.total)]] : [])],
                 body: card('Aging Dues', 'Outstanding balances by age bucket (oldest bills paid first)', canvasBox('aging', 240)),
-                draw(el) { barChart(el.querySelector('[data-chart=aging]'), ['0–30 days', '31–60 days', '61–90 days', '90+ days'], [{ label: 'Receivables', data: B.map(k => d.receivables.buckets[k]), color: '#6366f1' }, { label: 'Payables', data: B.map(k => d.payables.buckets[k]), color: '#f59e0b' }], { legend: true }); },
+                draw(el) { barChart(el.querySelector('[data-chart=aging]'), ['0–30 days', '31–60 days', '61–90 days', '90+ days'], [d.receivables && { label: 'Receivables', data: B.map(k => d.receivables.buckets[k]), color: '#6366f1' }, d.payables && { label: 'Payables', data: B.map(k => d.payables.buckets[k]), color: '#f59e0b' }].filter(Boolean), { legend: true }); },
                 tables: [
-                    { title: 'Receivables (customers)', header: ['Customer', '0–30 days', '31–60 days', '61–90 days', '90+ days', 'Balance'], money: [1, 2, 3, 4, 5], show: true, empty: 'No outstanding customer receivables.', rows: d.receivables.parties.length ? [...rows(d.receivables), totalRow(d.receivables)] : [] },
-                    { title: 'Payables (vendors)', header: ['Vendor', '0–30 days', '31–60 days', '61–90 days', '90+ days', 'Balance'], money: [1, 2, 3, 4, 5], show: true, empty: 'No outstanding supplier payables.', rows: d.payables.parties.length ? [...rows(d.payables), totalRow(d.payables)] : [] },
-                ],
+                    d.receivables && { title: 'Receivables (customers)', header: ['Customer', '0–30 days', '31–60 days', '61–90 days', '90+ days', 'Balance'], money: [1, 2, 3, 4, 5], show: true, empty: 'No outstanding customer receivables.', rows: d.receivables.parties.length ? [...rows(d.receivables), totalRow(d.receivables)] : [] },
+                    d.payables && { title: 'Payables (vendors)', header: ['Vendor', '0–30 days', '31–60 days', '61–90 days', '90+ days', 'Balance'], money: [1, 2, 3, 4, 5], show: true, empty: 'No outstanding supplier payables.', rows: d.payables.parties.length ? [...rows(d.payables), totalRow(d.payables)] : [] },
+                ].filter(Boolean),
             };
         },
         suppliers(d) {
@@ -446,13 +471,13 @@ HP.page('/reports', {
     title: 'Reports', perm: 'reports.view',
     async render(el, params, query) {
         let tab = SUBS[query.tab] ? query.tab : 'sales';
-        let sub = (SUBS[tab].find(s => s[0] === query.sub) || SUBS[tab][0])[0];
+        let sub = (subsOf(tab).find(s => s[0] === query.sub) || subsOf(tab)[0])[0];
         let range = { preset: 'today' };
         const cache = {};
         let current = null; // the view on screen (for Print / CSV)
 
         ui.mount(el, html`${ui.pageHeader({ title: html`<span class="inline-flex items-center gap-3">${icon('chart', 'w-6 h-6 text-muted')}${t('Reports')}</span>`, subtitle: 'Enterprise reporting suite — tenant-scoped, real-time data',
-            actions: html`<button class="btn btn-outline" data-print>${icon('printer')}${t('Print')}</button><button class="btn btn-outline" data-csv>${icon('download')}CSV</button>` })}
+            actions: canExport() ? html`<button class="btn btn-outline" data-print>${icon('printer')}${t('Print')}</button><button class="btn btn-outline" data-csv>${icon('download')}CSV</button>` : '' })}
           <div class="card card-pad mb-6" data-rangebox></div>
           <div class="mb-1 overflow-x-auto thin-scroll"><div class="inline-flex gap-1 rounded-xl border border-line bg-surface-2 p-1" data-maintabs></div></div>
           <div data-subtabs class="mt-3"></div>
@@ -465,9 +490,9 @@ HP.page('/reports', {
         };
         const drawTabs = () => {
             ui.mount(el.querySelector('[data-maintabs]'), html`${TABS.map(([v, l, ic]) => html`<button type="button" data-tab="${v}" class="flex items-center gap-2 whitespace-nowrap rounded-lg px-4 h-9 text-sm font-medium ${v === tab ? 'bg-surface text-accent shadow-sm' : 'text-muted hover:text-ink'}">${icon(ic, 'w-4 h-4')}${t(l)}</button>`)}`);
-            ui.mount(el.querySelector('[data-subtabs]'), tab === 'financial' ? '' : html`<div class="overflow-x-auto thin-scroll">${ui.tabs('sub', SUBS[tab], sub)}</div>`);
+            ui.mount(el.querySelector('[data-subtabs]'), tab === 'financial' ? '' : html`<div class="overflow-x-auto thin-scroll">${ui.tabs('sub', subsOf(tab), sub)}</div>`);
         };
-        const setButtons = on => { for (const s of ['[data-print]', '[data-csv]']) el.querySelector(s).disabled = !on; };
+        const setButtons = on => { for (const s of ['[data-print]', '[data-csv]']) { const b = el.querySelector(s); if (b) b.disabled = !on; } };
 
         async function show() {
             killCharts();
@@ -478,11 +503,11 @@ HP.page('/reports', {
             if (!cache[key]) { box.innerHTML = String(ui.loading()); setButtons(false); cache[key] = await api.get('/api/reports/' + tab, range); }
             const d = cache[key];
             drawRange(d.range);
-            const v = VIEWS[tab][sub](d);
+            const v0 = VIEWS[tab][sub](d), v = { ...v0, tables: (v0.tables || []).map(costless) };
             current = { ...v, range: v.range === false ? null : d.range };
             if (tab === 'financial') {
                 const top = VIEWS.financial.top(d);
-                ui.mount(box, html`${top.body}<div class="mt-8 overflow-x-auto thin-scroll">${ui.tabs('sub', SUBS.financial, sub)}</div><div class="mt-6">${v.body}</div>${(v.tables || []).filter(x => x.show).map(tb => html`${tb.title ? sectionTitle(tb.title) : html`<div class="mt-6"></div>`}${tableHtml(tb)}`)}`);
+                ui.mount(box, html`${top.body}<div class="mt-8 overflow-x-auto thin-scroll">${ui.tabs('sub', subsOf('financial'), sub)}</div><div class="mt-6">${v.body}</div>${(v.tables || []).filter(x => x.show).map(tb => html`${tb.title ? sectionTitle(tb.title) : html`<div class="mt-6"></div>`}${tableHtml(tb)}`)}`);
                 top.draw(box);
             } else {
                 ui.mount(box, html`${v.body || ''}${(v.tables || []).filter(x => x.show).map(tb => html`${tb.title ? sectionTitle(tb.title) : html`<div class="mt-6"></div>`}${tableHtml(tb)}`)}`);
@@ -492,7 +517,7 @@ HP.page('/reports', {
         }
         const go = async () => { try { await show(); } catch (e) { ui.mount(el.querySelector('[data-content]'), html`<div class="card card-pad text-sm text-rose-600">${e.message}</div>`); } };
 
-        ui.on(el, 'click', '[data-tab]', (e, b) => { tab = b.dataset.tab; sub = SUBS[tab][0][0]; go(); });
+        ui.on(el, 'click', '[data-tab]', (e, b) => { tab = b.dataset.tab; sub = subsOf(tab)[0][0]; go(); });
         ui.on(el, 'click', '[data-tabs="sub"] [data-v]', (e, b) => { sub = b.dataset.v; go(); });
         ui.on(el, 'click', '[data-preset]', (e, b) => { range = { preset: b.dataset.preset }; go(); });
         ui.on(el, 'change', '[data-from],[data-to]', () => {
@@ -520,6 +545,8 @@ HP.page('/reports', {
 HP.page('/reports/profit-loss', {
     title: 'Profit & Loss', perm: 'reports.view',
     async render(el) {
+        // profit and the cost of goods: only for "View cost price & profit"
+        if (!C()) return lockedPage(el, 'Profit & Loss', NO_COST);
         let range = { preset: 'today' };
         const open = { rev: true, cogs: true, exp: true };
         let data = null;
@@ -539,7 +566,7 @@ HP.page('/reports/profit-loss', {
                 <div><h1 class="text-2xl font-bold tracking-tight">${t('Profit & Loss')}</h1><p class="mt-1 text-sm text-muted">GAAP-aligned income statement for the selected period</p></div>
                 <div class="flex flex-col items-end gap-3"><div class="flex flex-wrap justify-end gap-2">${presetPills(PL_PRESETS, range.preset)}</div>
                   <div class="flex flex-wrap items-end justify-end gap-2"><div><label class="label">From</label><input type="date" class="input w-40" data-from value="${r.fromDay}"></div><div><label class="label">To</label><input type="date" class="input w-40" data-to value="${r.toDay}"></div>
-                  <button class="btn btn-primary h-10" data-search>${t('Search')}</button><button class="btn btn-outline h-10" data-print>${t('Print')}</button></div></div>
+                  <button class="btn btn-primary h-10" data-search>${t('Search')}</button>${canExport() ? html`<button class="btn btn-outline h-10" data-print>${t('Print')}</button>` : ''}</div></div>
               </div>
               ${kpiRow([
                   kpi({ label: 'Gross Profit', value: M(p.grossProfit), tone: p.grossProfit < 0 ? 'bad' : 'good', badge: html`<span class="ms-auto">${pill('GM', gm)}</span>` }),
@@ -593,7 +620,9 @@ HP.page('/reports/profit-loss', {
 HP.page('/reports/product-performance', {
     title: 'Product Performance', perm: 'reports.view',
     async render(el) {
-        let range = { preset: 'month' }, data = null, categoryId = '', q = '', sort = { key: 'netProfit', dir: -1 };
+        let range = { preset: 'month' }, data = null, categoryId = '', q = '', sort = { key: C() ? 'netProfit' : 'revenue', dir: -1 };
+        // without cost.view: quantity, average price and revenue only (no cost, COGS, profit or margin)
+        const COLS = () => [['qty', 'Qty Sold'], ['avgCost', 'AVG COST'], ['avgPrice', 'AVG PRICE'], ['revenue', 'Revenue'], ['cogs', 'COGS'], ['netProfit', 'Net Profit'], ['margin', 'Margin']].filter(([k]) => C() || !['avgCost', 'cogs', 'netProfit', 'margin'].includes(k));
         const PP_PRESETS = [['today', 'Today'], ['week', 'This Week'], ['month', 'This Month'], ['custom', 'Custom']];
         const SORTABLE = { qty: 'Qty Sold', revenue: 'Revenue', netProfit: 'Net Profit', margin: 'Margin' };
         const periodText = () => (range.preset === 'custom' ? `${data.range.fromDay} — ${data.range.toDay}` : t((PRESETS.find(p => p[0] === range.preset) || [, ''])[1]));
@@ -606,47 +635,50 @@ HP.page('/reports/product-performance', {
         function tableRows() {
             const rows = filtered().filter(p => !q || p.name.toLowerCase().includes(q));
             rows.sort((a, b) => (a[sort.key] - b[sort.key]) * sort.dir || a.name.localeCompare(b.name));
-            if (!rows.length) return html`<tr><td colspan="9" class="py-10 text-center text-sm text-muted">No products sold in this period.</td></tr>`;
+            if (!rows.length) return html`<tr><td colspan="${2 + COLS().length}" class="py-10 text-center text-sm text-muted">No products sold in this period.</td></tr>`;
             return html`${rows.map((p, i) => html`<tr><td class="text-muted">${i + 1}</td><td><div class="font-medium">${p.name}</div><div class="text-[11px] uppercase tracking-wide text-muted">${p.category || 'Other'}</div></td>
-              <td class="num">${fmt.qty(p.qty)}</td><td class="num">${M(p.avgCost)}</td><td class="num">${M(p.avgPrice)}</td><td class="num">${M(p.revenue)}</td><td class="num">${M(p.cogs)}</td>
+              <td class="num">${fmt.qty(p.qty)}</td>${C() ? html`<td class="num">${M(p.avgCost)}</td>` : ''}<td class="num">${M(p.avgPrice)}</td><td class="num">${M(p.revenue)}</td>${C() ? html`<td class="num">${M(p.cogs)}</td>
               <td class="num font-semibold ${p.netProfit < 0 ? 'text-bad' : ''}">${M(p.netProfit)}</td>
-              <td class="num ${p.margin < 0 ? 'text-bad' : 'text-good'}"><span class="inline-flex items-center gap-1">${p.margin < 0 ? icon('alert', 'w-3.5 h-3.5') : ''}${fmt.pct(p.margin)}</span></td></tr>`)}`;
+              <td class="num ${p.margin < 0 ? 'text-bad' : 'text-good'}"><span class="inline-flex items-center gap-1">${p.margin < 0 ? icon('alert', 'w-3.5 h-3.5') : ''}${fmt.pct(p.margin)}</span></td>` : ''}</tr>`)}`;
         }
-        const head = () => html`<tr><th>RANK</th><th>PRODUCT</th>${[['qty', 'Qty Sold'], ['avgCost', 'AVG COST'], ['avgPrice', 'AVG PRICE'], ['revenue', 'Revenue'], ['cogs', 'COGS'], ['netProfit', 'Net Profit'], ['margin', 'Margin']].map(([k, l]) =>
+        const head = () => html`<tr><th>RANK</th><th>PRODUCT</th>${COLS().map(([k, l]) =>
             SORTABLE[k] ? html`<th class="!text-right"><button type="button" data-sort="${k}" class="inline-flex items-center gap-1 uppercase ${sort.key === k ? 'text-accent' : ''}">${l} <span aria-hidden="true">${sort.key === k ? (sort.dir < 0 ? '↓' : '↑') : '↕'}</span></button></th>` : html`<th class="!text-right">${l}</th>`)}</tr>`;
 
         function view() {
             const rows = filtered();
-            const rev = rows.reduce((a, p) => a + p.revenue, 0), prof = rows.reduce((a, p) => a + p.netProfit, 0);
-            const topP = rows.length ? rows.reduce((a, b) => (b.netProfit > a.netProfit ? b : a)) : null;
+            const rev = rows.reduce((a, p) => a + p.revenue, 0), prof = rows.reduce((a, p) => a + (p.netProfit || 0), 0);
+            const topP = rows.length && C() ? rows.reduce((a, b) => (b.netProfit > a.netProfit ? b : a)) : null;
+            const topR = rows.length ? rows.reduce((a, b) => (b.revenue > a.revenue ? b : a)) : null;
             const topV = rows.length ? rows.reduce((a, b) => (b.qty > a.qty ? b : a)) : null;
             const r = data.range;
             return html`
               <div class="mb-6 flex flex-wrap items-start justify-between gap-4">
-                <div><h1 class="text-2xl font-bold tracking-tight">${t('Product Performance')}</h1><p class="mt-1 text-sm text-muted">Product-wise P&L — revenue, COGS, and margin by SKU.</p></div>
+                <div><h1 class="text-2xl font-bold tracking-tight">${t('Product Performance')}</h1><p class="mt-1 text-sm text-muted">${C() ? 'Product-wise P&L — revenue, COGS, and margin by SKU.' : t('Product-wise sales — quantity and revenue by product.')}</p></div>
                 <div class="flex flex-col items-end gap-3"><div class="flex flex-wrap items-center justify-end gap-2"><span class="me-1 flex items-center gap-1.5 text-xs font-semibold tracking-wider text-muted">${icon('calendar', 'w-4 h-4')}PERIOD</span>${presetPills(PP_PRESETS, range.preset)}</div>
                   <div class="flex flex-wrap items-end justify-end gap-2"><div><label class="label">From</label><input type="date" class="input w-40" data-from value="${r.fromDay}"></div><div><label class="label">To</label><input type="date" class="input w-40" data-to value="${r.toDay}"></div>
                   <div><label class="label">Category</label><select class="input w-56" data-cat><option value="">All categories</option>${data.categories.map(c => html`<option value="${c.id}" ${c.id === categoryId ? 'selected' : ''}>${c.name}</option>`)}</select></div></div></div>
               </div>
               <div class="grid gap-4 lg:grid-cols-3">
-                ${insight('award', 'TOP PROFITABLE PRODUCT', topP ? topP.name : '—', topP ? `${M(topP.netProfit)} profit · ${fmt.pct(topP.margin)} margin` : 'No sales in this period')}
+                ${C() ? insight('award', 'TOP PROFITABLE PRODUCT', topP ? topP.name : '—', topP ? `${M(topP.netProfit)} profit · ${fmt.pct(topP.margin)} margin` : 'No sales in this period')
+                    : insight('award', 'TOP REVENUE PRODUCT', topR ? topR.name : '—', topR ? `${M(topR.revenue)} revenue` : 'No sales in this period')}
                 ${insight('package', 'HIGHEST VOLUME PRODUCT', topV ? topV.name : '—', topV ? `${fmt.qty(topV.qty)} units sold` : 'No sales in this period')}
-                ${insight('chart', 'AVERAGE CATALOG MARGIN', fmt.pct(rev ? (prof / rev) * 100 : 0), 'Weighted across all sold products')}
+                ${C() ? insight('chart', 'AVERAGE CATALOG MARGIN', fmt.pct(rev ? (prof / rev) * 100 : 0), 'Weighted across all sold products') : insight('chart', 'NET REVENUE', M(rev), 'After discounts and returns, without tax')}
               </div>
-              <div class="mt-6 grid gap-6 lg:grid-cols-2">
-                ${card('Top 5 Products: Revenue vs Profit', 'Dual bars with 2.5D depth — indigo revenue, emerald profit', rows.length ? canvasBox('top5', 300) : emptyBox('No products sold in this period', 300))}
-                ${card('Profit Margin Distribution', 'Share of total profit pool by product', rows.some(p => p.netProfit > 0) ? html`<div class="flex flex-wrap items-center gap-6" style="min-height:300px"><div class="relative h-[200px] w-[200px] shrink-0"><canvas data-chart="dist"></canvas></div>${legendRows(rows.filter(p => p.netProfit > 0).sort((a, b) => b.netProfit - a.netProfit).slice(0, 6).map((p, i) => ({ label: p.name, value: p.netProfit, color: ui.PALETTE[i % 10] })), rows.filter(p => p.netProfit > 0).reduce((a, p) => a + p.netProfit, 0))}</div>` : emptyBox('No profitable products in this period', 300))}
+              <div class="mt-6 grid gap-6 ${C() ? 'lg:grid-cols-2' : ''}">
+                ${card(C() ? 'Top 5 Products: Revenue vs Profit' : 'Top 5 Products by Revenue', C() ? 'Dual bars with 2.5D depth — indigo revenue, emerald profit' : 'Net revenue for the selected period', rows.length ? canvasBox('top5', 300) : emptyBox('No products sold in this period', 300))}
+                ${!C() ? '' : card('Profit Margin Distribution', 'Share of total profit pool by product', rows.some(p => p.netProfit > 0) ? html`<div class="flex flex-wrap items-center gap-6" style="min-height:300px"><div class="relative h-[200px] w-[200px] shrink-0"><canvas data-chart="dist"></canvas></div>${legendRows(rows.filter(p => p.netProfit > 0).sort((a, b) => b.netProfit - a.netProfit).slice(0, 6).map((p, i) => ({ label: p.name, value: p.netProfit, color: ui.PALETTE[i % 10] })), rows.filter(p => p.netProfit > 0).reduce((a, p) => a + p.netProfit, 0))}</div>` : emptyBox('No profitable products in this period', 300))}
               </div>
               <div class="card mt-6">
-                <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-4"><div class="flex items-center gap-2 font-semibold">${icon('trending', 'w-5 h-5 text-muted')}Product Profitability</div>
-                  <div class="flex w-full items-center gap-2 sm:w-auto"><input class="input min-w-0 sm:w-72" placeholder="Search products…" data-q value="${q}"><button class="btn btn-outline" data-csv ${rows.length ? '' : 'disabled'}>${icon('download')}CSV</button></div></div>
+                <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-4"><div class="flex items-center gap-2 font-semibold">${icon('trending', 'w-5 h-5 text-muted')}${t(C() ? 'Product Profitability' : 'Product Sales')}</div>
+                  <div class="flex w-full items-center gap-2 sm:w-auto"><input class="input min-w-0 sm:w-72" placeholder="Search products…" data-q value="${q}">${canExport() ? html`<button class="btn btn-outline" data-csv ${rows.length ? '' : 'disabled'}>${icon('download')}CSV</button>` : ''}</div></div>
                 <div class="overflow-x-auto thin-scroll"><table class="tbl"><thead data-head>${head()}</thead><tbody data-rows>${tableRows()}</tbody></table></div>
               </div>`;
         }
         function draw() {
             const rows = filtered();
             const top = [...rows].sort((a, b) => b.revenue - a.revenue).slice(0, 5);
-            barChart(el.querySelector('[data-chart=top5]'), top.map(p => p.name), [{ label: 'Revenue', data: top.map(p => p.revenue), color: '#6366f1' }, { label: 'Profit', data: top.map(p => p.netProfit), color: '#10b981' }], { legend: true });
+            barChart(el.querySelector('[data-chart=top5]'), top.map(p => p.name), [{ label: 'Revenue', data: top.map(p => p.revenue), color: '#6366f1' }, ...(C() ? [{ label: 'Profit', data: top.map(p => p.netProfit), color: '#10b981' }] : [])], { legend: C() });
+            if (!C()) return;
             const pos = rows.filter(p => p.netProfit > 0).sort((a, b) => b.netProfit - a.netProfit).slice(0, 6);
             donutChart(el.querySelector('[data-chart=dist]'), pos.map(p => p.name), pos.map(p => p.netProfit), ui.PALETTE);
         }
@@ -661,8 +693,9 @@ HP.page('/reports/product-performance', {
         ui.on(el, 'change', '[data-cat]', (e, s) => { categoryId = s.value; redraw(); });
         ui.on(el, 'input', '[data-q]', (e, i) => { q = i.value.trim().toLowerCase(); const tb = el.querySelector('[data-rows]'); tb.innerHTML = String(tableRows()); ui.repage(tb); });
         ui.on(el, 'click', '[data-sort]', (e, b) => { const k = b.dataset.sort; sort = sort.key === k ? { key: k, dir: -sort.dir } : { key: k, dir: -1 }; el.querySelector('[data-head]').innerHTML = String(head()); const tb = el.querySelector('[data-rows]'); tb.innerHTML = String(tableRows()); ui.repage(tb); });
-        ui.on(el, 'click', '[data-csv]', () => ui.csv(`product-performance-${data.range.fromDay}-to-${data.range.toDay}.csv`, ['Product', 'Category', 'Qty Sold', 'Avg Cost', 'Avg Price', 'Revenue', 'COGS', 'Net Profit', 'Margin %'],
-            filtered().map(p => [p.name, p.category || 'Other', p.qty, R(p.avgCost), R(p.avgPrice), R(p.revenue), R(p.cogs), R(p.netProfit), p.margin])));
+        ui.on(el, 'click', '[data-csv]', () => (C() ? ui.csv(`product-performance-${data.range.fromDay}-to-${data.range.toDay}.csv`, ['Product', 'Category', 'Qty Sold', 'Avg Cost', 'Avg Price', 'Revenue', 'COGS', 'Net Profit', 'Margin %'],
+            filtered().map(p => [p.name, p.category || 'Other', p.qty, R(p.avgCost), R(p.avgPrice), R(p.revenue), R(p.cogs), R(p.netProfit), p.margin]))
+            : ui.csv(`product-sales-${data.range.fromDay}-to-${data.range.toDay}.csv`, ['Product', 'Category', 'Qty Sold', 'Avg Price', 'Revenue'], filtered().map(p => [p.name, p.category || 'Other', p.qty, R(p.avgPrice), R(p.revenue)]))));
         await load();
         return killCharts;
     },
@@ -687,44 +720,44 @@ HP.page('/reminders', {
         function view(d) {
             const k = d.kpis, a = d.aging, v = d.valueAtRisk;
             const B = ['0-30', '31-60', '61-90', '90+'];
-            const hasDues = B.some(b => a.receivables[b] || a.payables[b]);
-            const risk = [['Healthy Stock', v.healthy, '#10b981'], ['Low Stock', v.low, '#f59e0b'], ['Out of Stock', v.out, '#ef4444'], ['Expiring', v.expiring, '#a855f7']];
+            const hasDues = B.some(b => (a.receivables && a.receivables[b]) || (a.payables && a.payables[b]));
+            const risk = v ? [['Healthy Stock', v.healthy, '#10b981'], ['Low Stock', v.low, '#f59e0b'], ['Out of Stock', v.out, '#ef4444'], ['Expiring', v.expiring, '#a855f7']] : [];
             const tierBadge = e => (e.tier === 'expired' ? ui.badge('Expired', 'bad') : e.tier === 'urgent' ? ui.badge(`${e.daysLeft} days left`, 'bad') : ui.badge(`${e.daysLeft} days left`, 'warn'));
             return html`
               ${ui.pageHeader({ title: html`<span class="inline-flex items-center gap-3">${icon('bell', 'w-6 h-6 text-muted')}Action Center & Alert Dashboard</span>`, subtitle: 'Smart inbox — act on stock, expiry, and ledger risks in one click.', actions: html`<button class="btn btn-outline" data-refresh>${icon('refresh')}Refresh alerts</button>` })}
               ${kpiRow([
-                  kpi({ label: 'Total Overdue to Collect', value: M(k.overdueCollect), tone: 'ink', iconName: 'wallet', iconTone: 'bad', sub: k.olderThan30 ? `${M(k.olderThan30)} older than 30 days` : 'Customer khata dues' }),
-                  kpi({ label: 'Total Payables Due', value: M(k.payablesDue), tone: 'warn', iconName: 'banknote', iconTone: 'warn' }),
+                  k.overdueCollect === null ? '' : kpi({ label: 'Total Overdue to Collect', value: M(k.overdueCollect), tone: 'ink', iconName: 'wallet', iconTone: 'bad', sub: k.olderThan30 ? `${M(k.olderThan30)} older than 30 days` : 'Customer khata dues' }),
+                  k.payablesDue === null ? '' : kpi({ label: 'Total Payables Due', value: M(k.payablesDue), tone: 'warn', iconName: 'banknote', iconTone: 'warn' }),
                   kpi({ label: 'Stock Items at Risk', value: k.atRisk, tone: 'warn', iconName: 'box', iconTone: 'warn', sub: 'Low stock or expiring' }),
                   kpi({ label: 'Health Score', value: `${k.healthScore}/100`, tone: k.healthScore >= 70 ? 'good' : k.healthScore >= 40 ? 'warn' : 'bad', iconName: 'activity', iconTone: 'good' }),
               ])}
-              <div class="mt-6 grid gap-6 lg:grid-cols-2">
-                ${card('Aging Dues (Receivables vs Payables)', 'Outstanding balances by age bucket', hasDues ? canvasBox('aging', 280) : emptyBox('No outstanding dues to visualize', 280))}
-                ${card('Inventory Value at Risk', `Donut with inner shadow — ${fmt.sym()} value by stock health`, html`<div class="flex flex-wrap items-center gap-6" style="min-height:280px">
+              <div class="mt-6 grid gap-6 ${v ? 'lg:grid-cols-2' : ''}">
+                ${a.receivables || a.payables ? card('Aging Dues (Receivables vs Payables)', 'Outstanding balances by age bucket', hasDues ? canvasBox('aging', 280) : emptyBox('No outstanding dues to visualize', 280)) : ''}
+                ${v ? card('Inventory Value at Risk', `Donut with inner shadow — ${fmt.sym()} value by stock health`, html`<div class="flex flex-wrap items-center gap-6" style="min-height:280px">
                     <div class="relative h-[200px] w-[200px] shrink-0">${v.total ? html`<canvas data-chart="risk"></canvas>` : ''}<div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center"><span class="text-[10px] font-semibold tracking-wider text-muted">TOTAL VALUE</span><span class="text-sm font-bold">${M(v.total)}</span></div></div>
-                    ${legendRows(risk.filter(x => x[1] > 0 || x[0] === 'Healthy Stock').map(([l, val, c]) => ({ label: l, value: val, color: c })), v.total)}</div>`)}
+                    ${legendRows(risk.filter(x => x[1] > 0 || x[0] === 'Healthy Stock').map(([l, val, c]) => ({ label: l, value: val, color: c })), v.total)}</div>`) : ''}
               </div>
               <div class="mb-3 mt-8 flex items-center gap-2 text-xs font-semibold tracking-wider text-muted">${icon('alert', 'w-4 h-4')}SMART INBOX</div>
               <div class="space-y-4">
-                ${panel('low', 'box', 'warn', t('Low Stock Alert'), d.lowStock.length, [['PRODUCT'], ['CURRENT STOCK', 1], ['REORDER LEVEL', 1], ['RESTOCK CAPITAL', 1], ['ACTION', 1]],
-                    d.lowStock.map(x => html`<tr><td class="font-medium">${x.name}${x.status === 'Out of stock' ? html` <span class="ms-1">${ui.badge('Out of stock', 'bad', false)}</span>` : ''}</td><td class="num">${fmt.qty(x.stock)} <span class="text-xs text-muted">${x.unit}</span></td><td class="num">${fmt.qty(x.reorderLevel)}</td><td class="num">${M(x.restockCapital)}</td>
-                      <td class="num">${canBuy ? html`<a href="/purchases?productId=${x.id}&qty=${x.restockQty}" data-link class="btn btn-outline btn-sm">${icon('plus', 'w-3.5 h-3.5')}Create PO</a>` : ''}</td></tr>`), 'Every product is above its reorder level.')}
-                ${panel('exp', 'alert', 'bad', `Expiring Soon (${d.window.days}–${d.window.upTo} days)`, d.expiring.length, [['PRODUCT'], ['BATCH'], ['EXPIRY DATE'], ['VALUE RISK', 1], ['ACTIONS', 1]],
-                    d.expiring.map(x => html`<tr><td class="font-medium">${x.name}</td><td class="text-muted">${x.sku || '—'}</td><td>${fmt.date(x.expiryDate)} <span class="ms-1">${tierBadge(x)}</span></td><td class="num">${M(x.valueRisk)}</td>
+                ${panel('low', 'box', 'warn', t('Low Stock Alert'), d.lowStock.length, [['PRODUCT'], ['CURRENT STOCK', 1], ['ALERT QTY', 1], ...(C() ? [['RESTOCK CAPITAL', 1]] : []), ['ACTION', 1]],
+                    d.lowStock.map(x => html`<tr><td class="font-medium">${x.name}${x.status === 'Out of stock' ? html` <span class="ms-1">${ui.badge('Out of stock', 'bad', false)}</span>` : ''}</td><td class="num">${fmt.qty(x.stock)} <span class="text-xs text-muted">${x.unit}</span></td><td class="num">${fmt.qty(x.reorderLevel)}</td>${C() ? html`<td class="num">${M(x.restockCapital)}</td>` : ''}
+                      <td class="num">${canBuy ? html`<a href="/purchases?productId=${x.id}&qty=${x.restockQty}" data-link class="btn btn-outline btn-sm">${icon('plus', 'w-3.5 h-3.5')}Create PO</a>` : ''}</td></tr>`), 'No product is at or below its low stock alert.')}
+                ${panel('exp', 'alert', 'bad', `Expiring Soon (${d.window.days}–${d.window.upTo} days)`, d.expiring.length, [['PRODUCT'], ['BATCH'], ['EXPIRY DATE'], ...(C() ? [['VALUE RISK', 1]] : []), ['ACTIONS', 1]],
+                    d.expiring.map(x => html`<tr><td class="font-medium">${x.name}</td><td class="text-muted">${x.sku || '—'}</td><td>${fmt.date(x.expiryDate)} <span class="ms-1">${tierBadge(x)}</span></td>${C() ? html`<td class="num">${M(x.valueRisk)}</td>` : ''}
                       <td class="num">${has('inventory.edit') ? html`<a href="/products" data-link class="btn btn-outline btn-sm">${icon('edit', 'w-3.5 h-3.5')}Review stock</a>` : ''}</td></tr>`), 'No products expiring within the alert window.')}
-                ${panel('cust', 'users', 'good', 'Customer Dues', d.customers.length, [['CUSTOMER'], ['PHONE'], ['DUE AMOUNT', 1], ['ACTION', 1]],
+                ${!d.customers ? '' : panel('cust', 'users', 'good', 'Customer Dues', d.customers.length, [['CUSTOMER'], ['PHONE'], ['DUE AMOUNT', 1], ['ACTION', 1]],
                     d.customers.map(c => html`<tr><td class="font-medium">${c.name}<div class="text-xs text-muted">${c.oldestDays ? `oldest unpaid ${c.oldestDays} days` : 'today'}</div></td><td>${c.phone || '—'}</td><td class="num font-semibold text-warn">${M(c.balance)}</td>
                       <td class="num">${canPay ? html`<a href="/payments?type=in&partyId=${c.id}" data-link class="btn btn-outline btn-sm">${icon('arrowDown', 'w-3.5 h-3.5')}Collect</a>` : ''}</td></tr>`), 'No outstanding customer receivables.')}
-                ${panel('sup', 'dollar', 'gray', 'Supplier Dues', d.suppliers.length, [['VENDOR'], ['DUE AMOUNT', 1], ['ACTION', 1]],
+                ${!d.suppliers ? '' : panel('sup', 'dollar', 'gray', 'Supplier Dues', d.suppliers.length, [['VENDOR'], ['DUE AMOUNT', 1], ['ACTION', 1]],
                     d.suppliers.map(s => html`<tr><td class="font-medium">${s.name}<div class="text-xs text-muted">${s.oldestDays ? `oldest unpaid ${s.oldestDays} days` : 'today'}</div></td><td class="num font-semibold text-bad">${M(s.balance)}</td>
                       <td class="num">${canPay ? html`<a href="/payments?type=out&partyId=${s.id}" data-link class="btn btn-outline btn-sm">${icon('arrowUp', 'w-3.5 h-3.5')}Pay</a>` : ''}</td></tr>`), 'No outstanding supplier payables.')}
               </div>`;
         }
         function draw(d) {
             const B = ['0-30', '31-60', '61-90', '90+'];
-            barChart(el.querySelector('[data-chart=aging]'), ['0–30 days', '31–60 days', '61–90 days', '90+ days'], [{ label: 'Receivables', data: B.map(k => d.aging.receivables[k]), color: '#6366f1' }, { label: 'Payables', data: B.map(k => d.aging.payables[k]), color: '#f97316' }], { legend: true });
+            barChart(el.querySelector('[data-chart=aging]'), ['0–30 days', '31–60 days', '61–90 days', '90+ days'], [d.aging.receivables && { label: 'Receivables', data: B.map(k => d.aging.receivables[k]), color: '#6366f1' }, d.aging.payables && { label: 'Payables', data: B.map(k => d.aging.payables[k]), color: '#f97316' }].filter(Boolean), { legend: true });
             const v = d.valueAtRisk;
-            donutChart(el.querySelector('[data-chart=risk]'), ['Healthy Stock', 'Low Stock', 'Out of Stock', 'Expiring'], [v.healthy, v.low, v.out, v.expiring], ['#10b981', '#f59e0b', '#ef4444', '#a855f7'], { cutout: '72%' });
+            if (v) donutChart(el.querySelector('[data-chart=risk]'), ['Healthy Stock', 'Low Stock', 'Out of Stock', 'Expiring'], [v.healthy, v.low, v.out, v.expiring], ['#10b981', '#f59e0b', '#ef4444', '#a855f7'], { cutout: '72%' });
         }
         const redraw = () => { killCharts(); ui.mount(el, view(data)); draw(data); };
         async function load() { data = await api.get('/api/reports/reminders'); redraw(); }
@@ -741,6 +774,8 @@ HP.page('/reminders', {
 HP.page('/reports/bill-profit', {
     title: 'Bill-Wise Profit', perm: 'reports.view',
     async render(el) {
+        // every figure here is cost and profit: only for "View cost price & profit"
+        if (!C()) return lockedPage(el, 'Bill-Wise Profit', NO_COST);
         let range = { preset: 'month' }, q = '', data = null, sort = { key: 'date', dir: -1 };
         const load = async () => {
             el.querySelector('[data-body]').innerHTML = String(ui.loading());
@@ -803,7 +838,7 @@ HP.page('/reports/bill-profit', {
         }
         ui.mount(el, html`<div class="mb-6 flex flex-wrap items-start justify-between gap-4">
               <div><h1 class="text-2xl font-bold tracking-tight">${t('Bill-Wise Profit')}</h1><p class="mt-1 text-sm text-muted">${t('Profit on every bill: sales, purchase cost and net profit — click a bill for its items.')}</p></div>
-              <div class="flex flex-wrap items-center gap-2">${ui.rangeButton(range)}<button class="btn btn-outline" data-csv>${icon('download')}CSV</button><button class="btn btn-outline" data-print>${icon('printer')}${t('Print')}</button></div></div>
+              <div class="flex flex-wrap items-center gap-2">${ui.rangeButton(range)}${canExport() ? html`<button class="btn btn-outline" data-csv>${icon('download')}CSV</button><button class="btn btn-outline" data-print>${icon('printer')}${t('Print')}</button>` : ''}</div></div>
             <div class="mb-4 relative max-w-md"><span class="absolute inset-y-0 start-3 flex items-center text-muted">${icon('search')}</span><input class="input ps-9" placeholder="${t('Search bill no or customer')}" data-q></div>
             <div data-body></div>`);
         let timer = null;

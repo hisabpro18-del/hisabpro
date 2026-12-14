@@ -11,14 +11,19 @@ let posDraft = null;
 
 HP.page('/pos', {
     title: 'POS Terminal', perm: 'sales.create',
-    async render(el) {
+    async render(el, params, query = {}) {
         if (HP.receipt && HP.receipt.warm) HP.receipt.warm();
         const [boot, catalog] = await Promise.all([api.get('/api/pos/bootstrap'), api.get('/api/inventory/catalog')]);
         const P = prefs();
         if (P.wholesale === undefined) P.wholesale = !!(boot.pos && boot.pos.wholesaleMode);
         if (P.view === undefined) P.view = boot.pos && boot.pos.defaultMode === 'BARCODE' ? 'RETAIL' : 'VISUAL';
         let cat = 'ALL', q = '', hi = -1; // hi: the search result picked with the ↓ ↑ keys (Enter adds it)
-        const fresh = () => ({ clientId: uuid(), lines: [], mode: 'WALKIN', customer: null, customerName: 'Walk-in Customer', priceMode: P.wholesale ? 'WHOLESALE' : 'RETAIL', discountType: 'AMOUNT', discountValue: '', split: false, payments: [{ method: 'CASH', amount: '' }], splitAmounts: { CASH: '', CARD: '', BANK: '' } });
+        // edit: { id, number, date, cashierName, revision, updatedAt } while a saved bill is being changed (Sales → Edit bill)
+        const fresh = () => ({ clientId: uuid(), lines: [], mode: 'WALKIN', customer: null, customerName: 'Walk-in Customer', priceMode: P.wholesale ? 'WHOLESALE' : 'RETAIL', discountType: 'AMOUNT', discountValue: '', round: false, split: false, payments: [{ method: 'CASH', amount: '' }], splitAmounts: { CASH: '', CARD: '', BANK: '' }, edit: null });
+        const roundTo = Number(boot.pos && boot.pos.roundTo) || 0;
+        const discountLimit = Number(boot.pos && boot.pos.discountLimit) || 0;
+        const isOwner = HP.session.role === 'OWNER';
+        const seeBalances = boot.canSeeBalances !== false;
         // a cart from before per-line prices (kept draft, held sale) gets the bill's mode on every line
         const normalize = c => { if (!c.priceMode) c.priceMode = P.wholesale || (c.customer && c.customer.group === 'WHOLESALE') ? 'WHOLESALE' : 'RETAIL'; for (const l of c.lines) if (!l.pm) l.pm = c.priceMode; return c; };
         let cart = normalize(posDraft || fresh());
@@ -48,19 +53,23 @@ HP.page('/pos', {
 
         // ── totals (the same maths the server uses) ──
         const totals = () => {
-            const b = Calc.bill(cart.lines.map(l => ({ qty: l.qty, price: l.price, lineDiscount: l.lineDiscount || 0, taxRate: l.taxRate })), {
+            const b = Calc.bill(cart.lines.map(l => ({ qty: l.qty, price: l.price, lineDiscount: l.lineDiscount || 0, taxRate: l.taxRate, fixedRate: !!l.fixedRate })), {
                 discountType: cart.discountType, discountValue: cart.discountType === 'PERCENT' ? Number(cart.discountValue) || 0 : Number(cart.discountValue) || 0, defaultRate: boot.defaultRate,
+                round: !!cart.round && roundTo > 0, roundTo,
             });
             const pays = cart.split ? Object.entries(cart.splitAmounts).map(([method, a]) => ({ method, amount: fmt.toPaisa(a) })) : cart.payments.map(p => ({ method: p.method, amount: fmt.toPaisa(p.amount) }));
             const s = Calc.settle(b.total, pays.filter(p => p.amount > 0));
-            return { ...b, ...s, pays };
+            // the discount the bill really gives against the list prices (line + bill discounts, a lower typed price, round
+            // off): the server measures it the same way for the discount limit
+            const eff = Calc.listDiscount(cart.lines.map(l => { const p = byId[l.productId]; return Calc.round(l.qty * (p ? unitPrice(p, l.unitId, lineMode(l)) : l.price)); }), b);
+            return { ...b, ...s, pays, eff };
         };
 
         // ── layout ──
         // side by side from tablet width; on a phone the products come first and the sale below them (one scrolling page)
         ui.mount(el, html`<div class="-mx-4 -my-6 flex flex-col sm:-mx-6 md:h-[calc(100%+3rem)] md:min-h-[560px] md:flex-row" data-pos>
             <section class="min-w-0 flex-1 px-4 py-6 sm:px-6 md:overflow-y-auto thin-scroll" data-left></section>
-            <aside class="flex w-full shrink-0 flex-col border-t border-line bg-surface md:max-w-[460px] md:overflow-y-auto md:border-s md:border-t-0 thin-scroll" data-right></aside>
+            <aside class="flex w-full shrink-0 flex-col border-t border-line bg-surface md:max-w-[440px] md:overflow-y-auto md:border-s md:border-t-0 lg:max-w-[500px] xl:max-w-[560px] 2xl:max-w-[620px] thin-scroll" data-right></aside>
           </div>
           <div class="fixed inset-x-0 bottom-0 z-30 hidden border-t border-line bg-surface/95 px-4 py-2.5 shadow-lg backdrop-blur md:!hidden" data-cartbar></div>`);
         const left = el.querySelector('[data-left]'), right = el.querySelector('[data-right]'), cartbar = el.querySelector('[data-cartbar]');
@@ -84,7 +93,9 @@ HP.page('/pos', {
             if (memo.key !== key) memo = { key, list: ProductSearch.search(cat === 'ALL' ? catalog : catalog.filter(p => p.categoryId === cat), q) };
             return memo.list;
         };
-        const inCart = id => cart.lines.filter(l => l.productId === id).reduce((s, l) => s + l.qty / (l.factor || 1), 0);
+        // while a saved bill is edited its own quantities are still out of stock: they count as free again
+        const inCart = id => cart.lines.filter(l => l.productId === id).reduce((s, l) => s + l.qty / (l.factor || 1), 0)
+            - (cart.edit ? (cart.edit.items || []).filter(i => i.productId === id).reduce((s, i) => s + i.baseQty, 0) : 0);
 
         function drawLeft() {
             const cats = boot.categories.filter(c => catalog.some(p => p.categoryId === c.id));
@@ -101,7 +112,7 @@ HP.page('/pos', {
         }
         function productsHtml(list) {
             if (!list.length) return ui.empty({ iconName: 'package', title: catalog.length ? 'No products match' : 'No products yet', text: catalog.length ? 'Try another search or category.' : 'Add products under Inventory → Products.' });
-            if (P.view === 'RETAIL') return html`<div class="card overflow-hidden"><table class="tbl" data-nopage><thead><tr><th>SKU / Barcode</th><th>Name</th><th class="!text-right">Price</th><th class="!text-right">Stock</th></tr></thead><tbody>${list.map((p, k) => html`<tr class="cursor-pointer ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-muted' : ''} ${k === hi ? 'bg-accent-soft outline-2 outline-accent' : ''}" data-add="${p.id}" ${k === hi ? raw('data-hi') : ''}><td class="font-mono text-xs text-muted">${p.barcode || p.sku || '—'}</td><td class="font-semibold">${p.name}</td><td class="num">${fmt.money(basePrice(p))}</td><td class="num ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-bad' : ''}">${p.type === 'SERVICE' ? '—' : fmt.qty(p.stock - inCart(p.id))}</td></tr>`)}</tbody></table></div>`;
+            if (P.view === 'RETAIL') return html`<div class="card overflow-hidden"><table class="tbl" data-nopage><thead><tr><th>SKU / Barcode</th><th>Name</th><th class="!text-right">Price</th><th class="!text-right">Stock</th></tr></thead><tbody>${list.map((p, k) => html`<tr class="cursor-pointer ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-muted' : ''} ${k === hi ? 'bg-accent-soft outline-2 outline-accent' : ''}" data-add="${p.id}" ${k === hi ? raw('data-hi') : ''}><td class="font-mono text-xs text-muted">${p.barcode || p.sku || '—'}</td><td class="font-semibold">${p.name}</td><td class="num whitespace-nowrap">${fmt.money(basePrice(p))}</td><td class="num ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-bad' : ''}">${p.type === 'SERVICE' ? '—' : fmt.qty(p.stock - inCart(p.id))}</td></tr>`)}</tbody></table></div>`;
             return html`<div class="@container"><div class="grid grid-cols-2 gap-3 @lg:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-5 @7xl:grid-cols-6">${list.map((p, k) => {
                 const left2 = p.type === 'SERVICE' ? null : Calc.q3(p.stock - inCart(p.id));
                 const out = left2 !== null && left2 <= 0;
@@ -123,36 +134,47 @@ HP.page('/pos', {
             drawCartBar(tt);
             const credit = cart.mode === 'CREDIT';
             const has = cart.lines.length > 0;
+            const ed = cart.edit;
+            // a discount above the shop's limit needs the admin's password when the bill is saved (owners are never asked)
+            const overLimit = !isOwner && discountLimit > 0 && tt.eff.pct > discountLimit && !(ed && tt.eff.pct <= (ed.origPct || 0) + 0.01);
+            const cu = cart.customer;
             right.innerHTML = String(html`
-              <div class="flex items-center justify-between px-5 pt-5"><h2 class="text-lg font-semibold">${t('Current Sale')}</h2>
-                <div class="flex items-center gap-1">${has ? html`<button class="btn btn-sm btn-ghost" data-hold>${icon('pause')}${t('Hold')}</button><button class="btn btn-sm btn-ghost" data-estimate>${icon('printer')}Print Estimate</button><button class="btn-icon !w-8 !h-8 border-0 !text-rose-600" data-clear aria-label="Clear cart">${icon('trash')}</button>` : ''}
+              ${ed ? html`<div class="flex flex-wrap items-center gap-2 border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200" data-editbar>${icon('edit', 'w-4 h-4')}<span class="min-w-0 flex-1"><b>${t('Editing')} ${ed.number}</b> <span class="text-xs opacity-80">· ${fmt.dateTime(ed.date)}${ed.cashierName ? ` · ${ed.cashierName}` : ''}${canEditAlone() ? '' : ` · ${t('needs the admin password')}`}</span></span><button class="btn btn-sm btn-outline" data-canceledit>${icon('x')}${t('Cancel edit')}</button></div>` : ''}
+              <div class="flex items-center justify-between px-5 pt-5"><h2 class="text-lg font-semibold">${ed ? t('Edit bill') : t('Current Sale')}</h2>
+                <div class="flex items-center gap-1">${has ? html`${ed ? '' : html`<button class="btn btn-sm btn-ghost" data-hold>${icon('pause')}${t('Hold')}</button>`}<button class="btn btn-sm btn-ghost" data-estimate>${icon('printer')}Print Estimate</button>${ed ? '' : html`<button class="btn-icon !w-8 !h-8 border-0 !text-rose-600" data-clear aria-label="Clear cart">${icon('trash')}</button>`}` : ''}
                 <button class="btn-icon !w-8 !h-8" data-settings aria-label="POS settings">${icon('settings')}</button></div></div>
-              <div class="px-5 pt-2">${credit ? html`<span class="badge border-amber-300 bg-amber-50 text-amber-700">${cart.customer ? `Credit (Udhar) — ${cart.customer.name}` : 'Credit (Udhar) — no customer'}</span>` : html`<span class="badge badge-gray">Walk-in</span>`}</div>
+              <div class="px-5 pt-2">${credit ? html`<span class="badge border-amber-300 bg-amber-50 text-amber-700">${cu ? `Credit (Udhar) — ${cu.name}` : 'Credit (Udhar) — no customer'}</span>` : html`<span class="badge badge-gray">Walk-in</span>`}</div>
               <div class="flex items-center justify-between gap-2 px-5 pt-3"><span class="text-xs text-muted">${t('Prices for the whole bill')}</span><span class="flex items-center gap-1">${ui.seg('price', [['RETAIL', t('Retail')], ['WHOLESALE', t('Wholesale')]], billMode())}${kbd('F2')}</span></div>
               <div class="flex items-center gap-1 px-5 pt-3"><div class="min-w-0 flex-1">${ui.seg('mode', [['WALKIN', t('Walk-in Customer')], ['CREDIT', t('Credit (Udhar)')]], cart.mode)}</div>${kbd('F3')}</div>
-              <div class="px-5 pt-3">${credit ? html`<div class="relative"><input class="input pe-10" placeholder="Customer…" data-cust value="${cart.customer ? cart.customer.name : ''}" autocomplete="off"><span class="kbd absolute end-2 top-2.5">F3</span></div>
-                  ${cart.customer ? html`<div class="mt-1.5 flex items-center justify-between text-xs"><span class="text-muted">${cart.customer.phone || ''}</span><span>Balance <b class="${cart.customer.balance > 0 ? 'text-warn' : ''}">${fmt.money(cart.customer.balance)}</b>${cart.customer.creditLimit ? html` · limit ${fmt.money(cart.customer.creditLimit)}` : ''}</span></div>
-                  <div class="mt-1.5 flex gap-2"><button class="btn btn-sm btn-outline" data-recvcust>${icon('handCoins')}Receive udhaar</button><button class="btn btn-sm btn-ghost" data-promcust>${icon('calendar')}Promise</button></div>${cart.customer.notes ? html`<div class="mt-1 rounded-lg bg-amber-50 px-2 py-1 text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-200">${icon('info', 'w-3.5 h-3.5 inline')} ${cart.customer.notes}</div>` : ''}` : ''}
+              <div class="px-5 pt-3">${credit ? html`<div class="relative"><input class="input pe-10" placeholder="Customer…" data-cust value="${cu ? cu.name : ''}" autocomplete="off"><span class="kbd absolute end-2 top-2.5">F3</span></div>
+                  ${cu ? html`<div class="mt-1.5 flex items-center justify-between text-xs"><span class="text-muted">${cu.phone || ''}${cu.group === 'WHOLESALE' ? html` · <span class="font-semibold text-accent">${t('Wholesale customer')}</span>` : ''}</span>${seeBalances && cu.balance !== undefined ? html`<span>Balance <b class="${cu.balance > 0 ? 'text-warn' : ''}">${fmt.money(cu.balance)}</b>${cu.creditLimit ? html` · limit ${fmt.money(cu.creditLimit)}` : ''}</span>` : ''}</div>
+                  ${seeBalances ? html`<div class="mt-1.5 flex gap-2"><button class="btn btn-sm btn-outline" data-recvcust>${icon('handCoins')}Receive udhaar</button><button class="btn btn-sm btn-ghost" data-promcust>${icon('calendar')}Promise</button></div>` : ''}${cu.notes ? html`<div class="mt-1 rounded-lg bg-amber-50 px-2 py-1 text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-200">${icon('info', 'w-3.5 h-3.5 inline')} ${cu.notes}</div>` : ''}` : ''}
                   <button class="mt-1.5 text-xs font-medium text-accent" data-newcust>+ Add Credit Customer</button>`
-                : html`<label class="label">${t('Customer name (receipt only)')}</label><input class="input" data-cname value="${cart.customerName}">`}</div>
-              <div class="mt-3 min-h-[96px] flex-1 overflow-y-auto thin-scroll border-t border-line px-5 py-1" data-lines>
-                ${has ? cart.lines.map((l, i) => html`<div class="-mx-2 border-b border-line-soft px-2 py-2.5 ${i === sel ? 'rounded-lg bg-accent-soft outline-2 outline-accent' : ''}" data-line="${i}" ${i === sel ? raw('data-sel') : ''}>
-                    <div class="flex items-start gap-2"><div class="min-w-0 flex-1"><div class="line-clamp-2 text-sm font-semibold leading-snug" title="${l.name}">${l.name}</div>${l.variantLabel || l.serial ? html`<div class="truncate text-xs text-muted">${l.variantLabel}${l.serial ? ` S/N ${l.serial}` : ''}</div>` : ''}</div>
+                : html`<div class="flex items-center gap-2"><label class="shrink-0 text-xs text-muted" for="pos-cname">${t('Customer name (receipt only)')}</label><input class="input h-9 min-w-0 flex-1" id="pos-cname" data-cname value="${cart.customerName}"></div>`}</div>
+              <div class="mt-3 min-h-[120px] flex-1 overflow-y-auto thin-scroll border-t border-line px-5 py-1 md:min-h-[32vh]" data-lines>
+                ${has ? cart.lines.map((l, i) => html`<div class="-mx-2 border-b border-line-soft px-2 py-2 ${i === sel ? 'rounded-lg bg-accent-soft outline-2 outline-accent' : ''}" data-line="${i}" ${i === sel ? raw('data-sel') : ''}>
+                    <div class="flex items-start gap-3"><div class="min-w-0 flex-1 text-sm font-semibold leading-snug break-words"><span class="text-muted font-normal">${i + 1}.</span> ${l.name}${l.variantLabel || l.serial ? html`<span class="ms-1 text-xs font-normal text-muted">${l.variantLabel && !String(l.name).includes(l.variantLabel) ? l.variantLabel : ''}${l.serial ? ` S/N ${l.serial}` : ''}</span>` : ''}</div>
+                      <div class="shrink-0 text-right text-sm font-bold tabular-nums">${fmt.money(tt.lines[i].total)}</div></div>
+                    <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
                       <div class="flex items-center gap-1"><button class="btn-icon !h-7 !w-7" data-dec="${i}" aria-label="Less">${icon('minus', 'w-3.5 h-3.5')}</button>
-                        <div class="w-14 text-center"><div class="text-sm font-semibold tabular-nums">${fmt.qty(l.qty)}</div>${l.unitName ? html`<div class="text-[10px] leading-none text-muted">${l.unitName}</div>` : ''}</div>
-                        <button class="btn-icon !h-7 !w-7" data-inc="${i}" aria-label="More">${icon('plus', 'w-3.5 h-3.5')}</button>
-                        <button class="ms-1 flex h-7 w-7 items-center justify-center rounded-full border text-[11px] font-bold ${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) ? 'border-accent bg-accent text-white' : 'border-line text-muted hover:bg-surface-2'}" data-ws="${i}" aria-pressed="${lineMode(l) === 'WHOLESALE' ? 'true' : 'false'}" title="${lineMode(l) === 'WHOLESALE' ? 'Wholesale price: click for the retail price' : hasWholesale(byId[l.productId]) ? `Retail price: click for the wholesale price (${fmt.money(unitPrice(byId[l.productId], l.unitId, 'WHOLESALE'))})` : 'No wholesale price is saved for this product'}">W</button>
-                        <button class="flex h-7 w-7 items-center justify-center rounded-full border border-line text-[10px] font-bold text-muted hover:bg-surface-2" data-w="${i}" title="Sell by amount / weight">Rs</button></div>
-                      <div class="w-24 text-right text-sm font-bold tabular-nums">${fmt.money(tt.lines[i].total)}</div>
-                      <button class="text-muted hover:text-rose-600" data-rm="${i}" aria-label="Remove item">${icon('trash')}</button></div>
-                    <div class="mt-1 flex items-center justify-between"><button class="text-[11px] text-muted hover:text-ink" data-note="${i}">+ Note / discount</button><span class="text-[11px] text-muted">${fmt.money(l.price)} each${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) && !l.custom ? ' · wholesale' : ''}${l.custom ? ' · own price' : ''}${l.lineDiscount ? ` · disc ${fmt.money(l.lineDiscount)}` : ''}${l.note ? ` · ${l.note}` : ''}${cart.customer && lastPrices[`${l.productId}:${l.unitId || ''}`] ? html` · <button class="text-accent" data-lastrate="${i}" title="Use this customer's last rate">last ${fmt.money(lastPrices[`${l.productId}:${l.unitId || ''}`].price)}</button>` : ''}</span></div></div>`)
+                        <div class="min-w-[3.5rem] text-center"><div class="text-sm font-semibold tabular-nums">${fmt.qty(l.qty)}</div>${l.unitName ? html`<div class="text-[10px] leading-none text-muted">${l.unitName}</div>` : ''}</div>
+                        <button class="btn-icon !h-7 !w-7" data-inc="${i}" aria-label="More">${icon('plus', 'w-3.5 h-3.5')}</button></div>
+                      <span class="text-xs text-muted tabular-nums">× ${fmt.money(l.price)}${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) && !l.custom ? ` · ${t('wholesale')}` : ''}${l.custom ? ` · ${t('own price')}` : ''}${l.lineDiscount ? ` · disc ${fmt.money(l.lineDiscount)}` : ''}</span>
+                      <div class="ms-auto flex items-center gap-1">
+                        <button class="flex h-7 w-7 items-center justify-center rounded-full border text-[11px] font-bold ${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) ? 'border-accent bg-accent text-white' : 'border-line text-muted hover:bg-surface-2'}" data-ws="${i}" aria-pressed="${lineMode(l) === 'WHOLESALE' ? 'true' : 'false'}" title="${lineMode(l) === 'WHOLESALE' ? 'Wholesale price: click for the retail price' : hasWholesale(byId[l.productId]) ? `Retail price: click for the wholesale price (${fmt.money(unitPrice(byId[l.productId], l.unitId, 'WHOLESALE'))})` : 'No wholesale price is saved for this product'}">W</button>
+                        <button class="flex h-7 w-7 items-center justify-center rounded-full border border-line text-[10px] font-bold text-muted hover:bg-surface-2" data-w="${i}" title="Sell by amount / weight">Rs</button>
+                        <button class="flex h-7 items-center rounded-full border border-line px-2 text-[11px] text-muted hover:bg-surface-2 hover:text-ink" data-note="${i}" title="${t('Note / discount')}">${icon('percent', 'w-3 h-3')}</button>
+                        <button class="flex h-7 w-7 items-center justify-center text-muted hover:text-rose-600" data-rm="${i}" aria-label="Remove item">${icon('trash', 'w-4 h-4')}</button></div></div>
+                    ${l.note || (cu && lastPrices[`${l.productId}:${l.unitId || ''}`]) ? html`<div class="mt-0.5 text-[11px] text-muted">${l.note ? html`<span>${l.note}</span>` : ''}${cu && lastPrices[`${l.productId}:${l.unitId || ''}`] ? html`${l.note ? ' · ' : ''}<button class="text-accent" data-lastrate="${i}" title="Use this customer's last rate">last ${fmt.money(lastPrices[`${l.productId}:${l.unitId || ''}`].price)}</button>` : ''}</div>` : ''}</div>`)
                 : html`<div class="flex h-full min-h-[120px] items-center justify-center text-sm text-muted">${t('Tap a product to begin')}</div>`}
               </div>
               ${has && !touchOnly ? html`<div class="hidden border-t border-line-soft px-5 py-1.5 text-[11px] text-muted md:block">${kbd('↑')}${kbd('↓')} ${t('select item')} · ${kbd('+')}${kbd('−')} ${t('quantity')} · ${kbd('Del')} ${t('remove')} · ${kbd('Esc')} ${t('cancel sale')}</div>` : ''}
               <div class="border-t border-line px-5 py-2.5 space-y-1.5 text-sm">
                 <div class="flex justify-between"><span class="text-muted">${t('Subtotal')}</span><span class="tabular-nums">${fmt.money(tt.subtotal)}</span></div>
                 <div class="flex items-center justify-between gap-3"><span class="text-muted">${t('Discount')}${kbd('F8', 'ms-1')}</span><div class="flex items-center gap-2"><div class="seg !p-0.5" data-seg="dtype"><button data-v="PERCENT" class="${cart.discountType === 'PERCENT' ? 'on' : ''} !h-6 !px-2">%</button><button data-v="AMOUNT" class="${cart.discountType === 'AMOUNT' ? 'on' : ''} !h-6 !px-2">Rs</button></div><input class="input h-8 w-24 text-right" type="number" min="0" step="0.01" placeholder="0" data-disc value="${cart.discountValue}"></div></div>
+                ${overLimit ? html`<div class="flex items-center gap-1.5 rounded-lg bg-amber-50 px-2 py-1 text-xs text-amber-800 dark:bg-amber-500/10 dark:text-amber-200" data-overlimit>${icon('lock', 'w-3.5 h-3.5')}${t('Discount')} ${tt.eff.pct}% (${fmt.money(tt.eff.amount)}) ${t('is above')} ${discountLimit}% — ${t('the admin password is asked when you save')}</div>` : ''}
                 <div class="flex justify-between"><button class="flex items-center gap-1 text-muted hover:text-ink" data-taxes>${t('Tax')} ${icon('chevronDown', 'w-3.5 h-3.5')}</button><span class="tabular-nums">${fmt.money(tt.tax)}</span></div>
+                ${roundTo > 0 && has ? html`<div class="flex items-center justify-between"><button class="flex items-center gap-1.5 ${cart.round ? 'font-medium text-ink' : 'text-muted hover:text-ink'}" data-round aria-pressed="${cart.round ? 'true' : 'false'}" title="${roundTo === 1 ? t('Drop the paisa') : `${t('Down to a multiple of')} Rs ${roundTo}`}"><span class="flex h-4 w-4 items-center justify-center rounded border ${cart.round ? 'border-accent bg-accent text-white' : 'border-line'}">${cart.round ? icon('check', 'w-3 h-3') : ''}</span>${t('Round off')}</button><span class="tabular-nums ${tt.roundOff ? '' : 'text-muted'}">${tt.roundOff ? fmt.money(tt.roundOff) : '—'}</span></div>` : ''}
                 <div class="flex items-center justify-between pt-1"><span class="text-xl font-bold text-accent">${t('Total')}</span><span class="text-2xl font-bold text-accent tabular-nums">${fmt.money(tt.total)}</span></div>
               </div>
               <div class="mx-5 rounded-lg bg-surface-2 p-3">
@@ -160,6 +182,7 @@ HP.page('/pos', {
                 ${cart.split ? html`<div class="space-y-2">${['CASH', 'CARD', 'BANK'].map(mth => html`<div class="flex items-center gap-2"><span class="w-14 text-sm">${t(mth === 'CASH' ? 'Cash' : mth === 'CARD' ? 'Card' : 'Bank')}</span><input class="input h-9 text-right" type="number" min="0" step="0.01" placeholder="0" data-splitamt="${mth}" value="${cart.splitAmounts[mth]}"></div>`)}</div>`
                 : html`${cart.payments.map((p, i) => html`<div class="mb-2 flex items-center gap-2"><select class="input h-9 w-28" data-pmethod="${i}">${['CASH', 'CARD', 'BANK'].map(mth => html`<option value="${mth}" ${p.method === mth ? raw('selected') : ''}>${t(mth === 'CASH' ? 'Cash' : mth === 'CARD' ? 'Card' : 'Bank')}</option>`)}</select><input class="input h-9 text-right" type="number" min="0" step="0.01" placeholder="0" data-pamt="${i}" value="${p.amount}">${i ? html`<button class="btn-icon !h-9 !w-9" data-prm="${i}" aria-label="Remove payment">${icon('x')}</button>` : ''}</div>`)}
                   ${cart.payments.length < 3 ? html`<button class="text-xs text-muted hover:text-ink" data-addpay>+ Add Payment</button>` : ''}`}
+                ${ed && ed.paidBefore ? html`<div class="mt-2 text-[11px] text-muted">${t('Paid on this bill before the edit')}: ${fmt.money(ed.paidBefore)}</div>` : ''}
               </div>
               <div class="px-5 pt-2 space-y-1 text-sm">
                 <div class="flex justify-between"><span class="text-muted">${t('Paid')}</span><span class="tabular-nums">${fmt.money(tt.paid)}</span></div>
@@ -167,10 +190,13 @@ HP.page('/pos', {
                 ${has && tt.due > 0 ? html`<div class="flex justify-between font-semibold text-orange-600"><span>${credit ? 'Due (Credit (Udhar))' : t('Remaining Balance')}</span><span class="tabular-nums">${fmt.money(tt.due)}</span></div>` : ''}
               </div>
               <div class="flex flex-wrap gap-2 px-5 pt-2">${[['exact', 'Exact'], [50000, 'Rs 500.00'], [100000, 'Rs 1,000.00'], [500000, 'Rs 5,000.00']].map(([v, l]) => html`<button class="rounded-full bg-surface-2 px-3 py-1 text-xs font-semibold hover:bg-line" data-tender="${v}">${l}</button>`)}</div>
-              <div class="grid grid-cols-[1fr_1fr_2fr] gap-2 px-5 pb-4 pt-3">
-                <button class="btn btn-outline h-14 flex-col !gap-0" data-hold ${has ? '' : raw('disabled')}>${t('Hold')}${kbd('F4', 'mt-0.5')}</button>
-                <button class="btn btn-outline h-14 flex-col !gap-0 !whitespace-normal leading-tight" data-estimate ${has ? '' : raw('disabled')}><span>Print Estimate</span>${kbd('F10', 'mt-0.5')}</button>
-                <button class="btn btn-primary h-14 text-base" data-charge title="F12 / Ctrl + Enter" ${has && !busy ? '' : raw('disabled')}>${busy ? ui.spinner('w-5 h-5 text-white') : ''}${t('Charge')} ${fmt.money(tt.total)}<span class="kbd ms-1 !bg-white/20 !text-white !border-white/30">F12</span></button>
+              <div class="grid grid-cols-3 gap-2 px-5 pt-3">
+                ${ed ? html`<button class="btn btn-outline h-12 flex-col !gap-0" data-canceledit>${t('Cancel edit')}</button>` : html`<button class="btn btn-outline h-12 flex-col !gap-0" data-hold ${has ? '' : raw('disabled')}>${t('Hold')}${kbd('F4', 'mt-0.5')}</button>`}
+                <button class="btn btn-outline h-12 flex-col !gap-0 !whitespace-normal leading-tight" data-estimate ${has ? '' : raw('disabled')}><span>Print Estimate</span>${kbd('F10', 'mt-0.5')}</button>
+                <button class="btn btn-outline h-12 flex-col !gap-0 !whitespace-normal leading-tight" data-preview title="${t('See the whole bill as it will print, before saving')}" ${has ? '' : raw('disabled')}><span class="inline-flex items-center gap-1">${icon('eye', 'w-4 h-4')}${t('Preview Bill')}</span>${kbd('F6', 'mt-0.5')}</button>
+              </div>
+              <div class="px-5 pb-4 pt-2">
+                <button class="btn btn-primary h-14 w-full text-base" data-charge title="F12 / Ctrl + Enter" ${has && !busy ? '' : raw('disabled')}>${busy ? ui.spinner('w-5 h-5 text-white') : ''}${ed ? t('Update bill') : t('Charge')} ${fmt.money(tt.total)}<span class="kbd ms-1 !bg-white/20 !text-white !border-white/30">F12</span></button>
               </div>`);
             // the price switch above the products shows the same as the bill's (a wholesale customer, W buttons)
             left.querySelectorAll('[data-seg=price] button').forEach(b => b.classList.toggle('on', b.dataset.v === billMode()));
@@ -178,7 +204,7 @@ HP.page('/pos', {
             if (custAc) { custAc.destroy(); custAc = null; }
             const ci = right.querySelector('[data-cust]');
             if (ci) custAc = ui.autocomplete(ci, {
-                search: async qq => (await api.get('/api/pos/customers', { q: qq })).map(c => ({ ...c, label: c.name, sub: `${c.phone || ''} · balance ${fmt.money(c.balance)}${c.creditLimit ? ' · limit ' + fmt.money(c.creditLimit) : ''}` })),
+                search: async qq => (await api.get('/api/pos/customers', { q: qq })).map(c => ({ ...c, label: c.name, sub: [c.phone || '', c.group === 'WHOLESALE' ? t('Wholesale') : '', c.balance !== undefined ? `balance ${fmt.money(c.balance)}` : '', c.creditLimit ? 'limit ' + fmt.money(c.creditLimit) : ''].filter(Boolean).join(' · ') })),
                 onPick: c => { cart.customer = c; customerPrices(); drawRight(); refreshProducts(); loadLastPrices(c.id); },
             });
         }
@@ -345,43 +371,191 @@ HP.page('/pos', {
                 onSubmit(v, d) { if (v.price !== Math.round(l.price)) { l.price = v.price; l.custom = true; } l.lineDiscount = v.lineDiscount; l.note = v.note; d.close(); drawRight(); } });
         }
 
-        // ── charge ──
-        async function charge() {
-            if (busy || !cart.lines.length) return;
-            const tt = totals();
-            if (cart.mode === 'CREDIT' && !cart.customer) { ui.toast('Choose the credit (udhar) customer first (F3).', 'error'); right.querySelector('[data-cust]')?.focus(); return; }
-            if (cart.mode === 'WALKIN' && tt.due > 0) {
-                // nothing typed: a walk-in sale is taken as exact cash
-                if (!tt.tendered && !cart.split) { cart.payments = [{ method: 'CASH', amount: (tt.total / 100).toFixed(2) }]; }
-                else { ui.toast(`${t('Remaining Balance')} ${fmt.money(tt.due)}: take the full amount, or switch to Credit (Udhar).`, 'error'); return; }
-            }
+        // ── charge (a new sale) or Update bill (an edit of a saved bill) ──
+        const canEditAlone = () => isOwner || Perms.has(HP.session, 'sales.edit');
+        function saleBody() {
             const t2 = totals();
-            const body = {
+            return {
                 clientId: cart.clientId, mode: cart.mode, priceMode: billMode() === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL', customerId: cart.customer ? cart.customer.id : null, customerName: cart.customerName,
                 items: cart.lines.map(l => ({ productId: l.productId, unitId: l.unitId, qty: l.qty, priceMode: lineMode(l), price: l.custom || l.weighed ? Math.round(l.price * 10000) / 10000 : undefined, lineDiscount: l.lineDiscount || 0, serial: l.serial, note: l.note })),
                 discountType: cart.discountType, discountValue: cart.discountType === 'PERCENT' ? Number(cart.discountValue) || 0 : fmt.toPaisa(cart.discountValue),
+                roundOff: cart.round && roundTo > 0 ? t2.roundOff || true : 0,
                 payments: t2.pays.filter(p => p.amount > 0),
             };
+        }
+        // the checks a bill needs before it is sent (or previewed): an udhaar customer, a walk-in paid in full
+        function readyToSave() {
+            const tt = totals();
+            if (cart.mode === 'CREDIT' && !cart.customer) { ui.toast('Choose the credit (udhar) customer first (F3).', 'error'); right.querySelector('[data-cust]')?.focus(); return false; }
+            if (cart.mode === 'WALKIN' && tt.due > 0) {
+                // nothing typed: a walk-in sale is taken as exact cash
+                if (!tt.tendered && !cart.split) { cart.payments = [{ method: 'CASH', amount: (tt.total / 100).toFixed(2) }]; }
+                else { ui.toast(`${t('Remaining Balance')} ${fmt.money(tt.due)}: take the full amount, or switch to Credit (Udhar).`, 'error'); return false; }
+            }
+            return true;
+        }
+        // Update bill: why it changes (kept with the bill's history)
+        function askReason() {
+            return new Promise(resolve => {
+                let done = false;
+                const finish = v => { if (!done) { done = true; resolve(v); } };
+                const m = ui.modal({
+                    title: `${t('Update bill')} ${cart.edit.number}`, subtitle: t('Why is this bill being changed? It is kept with the bill\'s history.'), width: 460,
+                    body: html`<form data-rf><label class="label">${t('Reason')} *</label><input class="input" name="reason" maxlength="300" autocomplete="off" autofocus placeholder="${t('e.g. wrong quantity, customer changed an item')}"></form>`,
+                    footer: html`<button class="btn btn-outline" data-close>${t('Back')}</button><button class="btn btn-primary" data-ok>${icon('check')}${t('Update bill')}</button>`,
+                    onClose: () => finish(null),
+                });
+                const go = e => { if (e) e.preventDefault(); const i = m.el.querySelector('[name=reason]'); const v = i.value.trim(); if (!v) { i.focus(); return; } finish(v); m.close(); };
+                m.el.querySelector('[data-rf]').addEventListener('submit', go);
+                m.el.querySelector('[data-ok]').addEventListener('click', go);
+            });
+        }
+        async function charge(opts = {}) {
+            if (busy || !cart.lines.length) return;
+            if (!readyToSave()) return;
+            const body = saleBody();
+            const ed = cart.edit;
+            let reason = '';
+            if (ed) { reason = await askReason(); if (reason === null) return focusSearch(); }
             busy = true; drawRight();
             try {
+                // a user without the permission (edit) or above the discount limit: the admin types their password once
+                const send = extra => HP.approve.run(ticket => (ed
+                    ? api.put('/api/pos/sales/' + ed.id, { ...body, ...extra, reason, baseUpdatedAt: ed.updatedAt, ...(ticket ? { approval: ticket } : {}) })
+                    : api.post('/api/pos/sales', { ...body, ...extra, ...(ticket ? { approval: ticket } : {}) })),
+                ed ? 'SALE_EDIT' : 'DISCOUNT', a => (a === 'DISCOUNT' ? { pct: totals().eff.pct, amount: totals().eff.amount, ref: ed ? ed.number : '', message: `${t('The bill gives')} ${totals().eff.pct}% ${t('off the list prices; the limit is')} ${discountLimit}%.` } : { refId: ed && ed.id, ref: ed && ed.number, reason }));
                 let sale;
-                try { sale = await api.post('/api/pos/sales', body); }
+                try { sale = await send({}); }
                 catch (e) {
-                    if (e.data && e.data.code === 'CREDIT_LIMIT' && boot.canOverrideLimit && await ui.confirm({ title: 'Over the credit limit', message: e.message + ' Sell anyway?', ok: 'Sell anyway' })) sale = await api.post('/api/pos/sales', { ...body, overrideLimit: true });
+                    if (e.data && e.data.code === 'CREDIT_LIMIT' && boot.canOverrideLimit && await ui.confirm({ title: 'Over the credit limit', message: e.message + ' Sell anyway?', ok: 'Sell anyway' })) sale = await send({ overrideLimit: true });
                     else throw e;
                 }
+                // stock on screen: an edit first gives back what the bill had taken
+                if (ed) for (const it of ed.items || []) if (byId[it.productId] && byId[it.productId].type !== 'SERVICE') byId[it.productId].stock = Calc.q3(byId[it.productId].stock + it.baseQty);
                 for (const it of sale.items) if (byId[it.productId] && byId[it.productId].type !== 'SERVICE') byId[it.productId].stock = Calc.q3(byId[it.productId].stock - it.baseQty);
                 const lastCustomerPhone = cart.customer ? cart.customer.phone : '';
                 cart = fresh(); lastPrices = {};
+                if (ed) leaveEditUrl();
                 busy = false; draw();
                 if (sale.customerId) { try { const full = await api.get('/api/pos/sales/' + sale.id); for (const k of ['customerBalance', 'customerPhone', 'customerAddress', 'customerCity']) sale[k] = full[k]; } catch { } }
-                if (boot.receipt.autoPrint) HP.receipt.printSale(sale);
-                HP.receipt.preview(sale, { phone: lastCustomerPhone, title: `${sale.number} · ${fmt.money(sale.total)}${sale.change ? ` · change ${fmt.money(sale.change)}` : ''}`, onNew: () => left.querySelector('[data-search]')?.focus() });
-            } catch (e) { busy = false; drawRight(); ui.fail(e); }
+                if (boot.receipt.autoPrint || opts.print) HP.receipt.printSale(sale);
+                if (ed) ui.toast(`${sale.number} ${t('updated')}${sale.approvedBy ? ` · ${t('approved by')} ${sale.approvedBy}` : ''}`);
+                HP.receipt.preview(sale, { phone: lastCustomerPhone, title: `${sale.number}${ed ? ` · ${t('updated')}` : ''} · ${fmt.money(sale.total)}${sale.change ? ` · change ${fmt.money(sale.change)}` : ''}`, onNew: () => left.querySelector('[data-search]')?.focus() });
+            } catch (e) {
+                busy = false; drawRight();
+                if (e && e.cancelled) return ui.toast(t('Not saved: the admin password was not given.'), 'info');
+                ui.fail(e);
+            }
+        }
+
+        // ── Preview Bill (F6): the whole bill exactly as it will print, before it is saved ──
+        function draftSale() {
+            const tt = totals();
+            const cu = cart.customer || {};
+            const ed = cart.edit;
+            return {
+                id: ed ? ed.id : null, number: ed ? ed.number : 'PREVIEW', date: ed ? ed.date : new Date(), status: 'PREVIEW', draft: true, mode: cart.mode,
+                customerId: cu.id || null, customerName: cart.customer ? cart.customer.name : cart.customerName, customerPhone: cu.phone || '', customerAddress: cu.address || '', customerCity: cu.city || '',
+                ...(cart.mode === 'CREDIT' && cu.balance !== undefined ? { customerBalance: cu.balance + tt.due } : {}),
+                items: cart.lines.map((l, i) => {
+                    const p = byId[l.productId];
+                    return { productId: l.productId, name: l.name, variantLabel: l.variantLabel, qty: l.qty, unitName: l.unitName, price: Math.round(l.price), mrp: p ? Math.round(unitPrice(p, l.unitId, 'RETAIL')) : Math.round(l.price), gross: tt.lines[i].gross, discount: tt.lines[i].discount, tax: tt.lines[i].tax, total: tt.lines[i].total, serial: l.serial, note: l.note };
+                }),
+                subtotal: tt.subtotal, discount: tt.discount, tax: tt.tax, roundOff: tt.roundOff, total: tt.total, paid: tt.paid, tendered: tt.tendered, change: tt.change, due: tt.due,
+                payments: tt.pays.filter(p => p.amount > 0), cashierName: ed ? ed.cashierName : (HP.session.name || HP.session.email || ''), revision: ed ? ed.revision + 1 : 0,
+            };
+        }
+        function previewBill() {
+            if (busy || !cart.lines.length) return;
+            if (!readyToSave()) return;
+            drawRight();
+            const sale = draftSale();
+            let paper;
+            try { paper = HP.receipt.receipt(sale, { draft: true }); }
+            catch (e) { paper = html`<div class="p-6 text-sm text-bad">${e.message}</div>`; }
+            const a4 = boot.receipt && (boot.receipt.paper === 'A4' || boot.receipt.paper === 'STANDARD');
+            const m = ui.modal({
+                title: html`<span class="inline-flex items-center gap-2">${icon('eye', 'w-4 h-4')}${t('Bill preview')}${cart.edit ? ` · ${cart.edit.number}` : ''}</span>`,
+                subtitle: t('Not saved yet: check the customer, items, prices, discount and total. Back to bill to correct anything.'), width: a4 ? 880 : 560,
+                body: html`<div class="rounded-xl bg-slate-200 p-4 dark:bg-slate-800"><div class="mx-auto overflow-x-auto bg-white p-3 shadow" style="width:fit-content;max-width:100%">${paper}</div></div>`,
+                footer: html`<button class="btn btn-outline me-auto" data-back>${t('Back to bill')}${kbd('Esc', 'ms-1')}</button><button class="btn btn-primary" data-final>${icon('printer')}${cart.edit ? t('Update & Print') : t('Final Print')}${touchOnly ? '' : html`<span class="kbd ms-1 !bg-white/20 !text-white !border-white/30">Enter</span>`}</button>`,
+                onClose: focusSearch,
+            });
+            if (HP.receipt.renderCodes) try { HP.receipt.renderCodes(m.el); } catch { }
+            const final = () => { m.close(); charge({ print: true }); };
+            m.el.querySelector('[data-back]').addEventListener('click', () => m.close());
+            m.el.querySelector('[data-final]').addEventListener('click', final);
+            m.el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.repeat) { e.preventDefault(); final(); } });
+            setTimeout(() => m.el.querySelector('[data-final]')?.focus(), 40);
+        }
+
+        // ── Edit bill (Sales → Edit): the saved bill in the cart; Update bill saves it under the same number ──
+        const leaveEditUrl = () => { if (/[?&]edit=/.test(location.search)) history.replaceState(history.state, '', '/pos'); };
+        // the bill's own prices stay; line discounts are worked out again from the saved lines and the bill discount
+        function cartFromSale(s, customer) {
+            const c = fresh();
+            c.edit = { id: s.id, number: s.number, date: s.date, cashierName: s.cashierName, revision: s.revision || 0, updatedAt: s.updatedAt, paidBefore: Number(s.paid) || 0, items: s.items.map(i => ({ productId: i.productId, baseQty: Number(i.baseQty) || 0 })) };
+            c.mode = s.mode === 'CREDIT' && customer ? 'CREDIT' : 'WALKIN';
+            c.customer = c.mode === 'CREDIT' ? customer : null;
+            c.customerName = s.customerName || 'Walk-in Customer';
+            c.priceMode = s.priceMode || 'RETAIL';
+            c.discountType = s.discountType || 'AMOUNT';
+            c.discountValue = Number(s.discountValue) ? String(c.discountType === 'PERCENT' ? Number(s.discountValue) : Number(s.discountValue) / 100) : '';
+            c.round = Number(s.roundOff) !== 0;
+            c.lines = s.items.map(i => {
+                const p = byId[i.productId];
+                const qty = Number(i.qty);
+                const price = qty ? Math.round(Number(i.gross) / qty * 10000) / 10000 : Number(i.price);
+                // the bill's price stays; it is marked as its own price only when it is not the product's list price
+                const list = p ? unitPrice(p, i.unitId || null, c.priceMode) : null;
+                // the bill keeps the tax rate it was made with (the server keeps the bill's own rate, cost and name too)
+                return { key: uuid(), productId: i.productId, name: i.name, variantLabel: i.variantLabel || '', unitId: i.unitId || null, unitName: i.unitName || '', factor: Number(i.factor) || 1, qty, price, pm: c.priceMode, taxRate: Number(i.taxRate) || 0, fixedRate: true, lineDiscount: 0, note: i.note || '', serial: i.serial || '', custom: list === null || Math.abs(Calc.round(qty * list) - Number(i.gross)) > 0, weighed: false };
+            });
+            // each saved line's discount = its own line discount + its share of the bill discount: take the shares off
+            const opts = { discountType: c.discountType, discountValue: Number(c.discountValue) || 0, defaultRate: boot.defaultRate };
+            const shares = Calc.bill(c.lines.map(l => ({ qty: l.qty, price: l.price, lineDiscount: 0, taxRate: l.taxRate, fixedRate: true })), opts).lines.map(x => x.discount);
+            c.lines.forEach((l, k) => { l.lineDiscount = Math.max(Number(s.items[k].discount) - shares[k], 0); });
+            const again = Calc.bill(c.lines.map(l => ({ qty: l.qty, price: l.price, lineDiscount: l.lineDiscount, taxRate: l.taxRate, fixedRate: true })), opts);
+            if (again.lines.some((x, k) => x.discount !== Number(s.items[k].discount))) {
+                // could not be split back: every line keeps its full saved discount, the bill discount becomes 0
+                c.lines.forEach((l, k) => { l.lineDiscount = Number(s.items[k].discount) || 0; });
+                c.discountType = 'AMOUNT'; c.discountValue = '';
+            }
+            // the discount the saved bill already gives (an edit is asked for the admin's password only when it gives more)
+            c.edit.origPct = Calc.listDiscount(s.items.map(i => { const p = byId[i.productId]; return p ? Calc.round(Number(i.qty) * unitPrice(p, i.unitId || null, c.priceMode)) : Number(i.total) - Number(i.tax); }), { lines: s.items.map(i => ({ total: Number(i.total), tax: Number(i.tax) })) }).pct;
+            const byMethod = {};
+            for (const p of s.payments || []) byMethod[p.method] = (byMethod[p.method] || 0) + Number(p.amount);
+            const pays = Object.entries(byMethod).filter(([, a]) => a > 0).slice(0, 3).map(([method, a]) => ({ method, amount: (a / 100).toFixed(2) }));
+            c.payments = pays.length ? pays : [{ method: 'CASH', amount: '' }];
+            return c;
+        }
+        async function loadEdit(id) {
+            let s;
+            try { s = await api.get('/api/pos/sales/' + id); } catch (e) { leaveEditUrl(); return ui.fail(e); }
+            if (s.status === 'CANCELLED') { leaveEditUrl(); return ui.toast(`${s.number} ${t('is cancelled: it cannot be edited.')}`, 'error'); }
+            if (Number(s.returnedTotal) > 0) { leaveEditUrl(); return ui.toast(`${s.number} ${t('has a return (credit note), so it cannot be edited. Use Sales Return.')}`, 'error'); }
+            // made on another PC / on the web, or its day is closed: the server says where it can be changed
+            if (s.changeBlock) { leaveEditUrl(); return ui.toast(`${s.number}: ${t(s.changeBlock)}`, 'error'); }
+            let customer = null;
+            if (s.customerId) {
+                try { customer = (await api.get('/api/pos/customers', { q: s.customerName })).find(c => c.id === s.customerId) || null; } catch { }
+                if (!customer) customer = { id: s.customerId, name: s.customerName, phone: s.customerPhone || '', group: 'RETAIL', notes: '' };
+            }
+            if (cart.lines.length && !(cart.edit && cart.edit.id === s.id) && !(await ui.confirm({ title: t('Replace the current cart?'), message: `${t('The cart on screen will be cleared to edit')} ${s.number}.`, ok: t('Edit bill') }))) { leaveEditUrl(); return; }
+            cart = cartFromSale(s, customer);
+            sel = -1; draw();
+            if (cart.customer) loadLastPrices(cart.customer.id);
+            ui.toast(`${t('Editing')} ${s.number}: ${t('change the bill, then Update bill')}`, 'info');
+        }
+        async function cancelEdit() {
+            if (!cart.edit) return;
+            if (!(await ui.confirm({ title: `${t('Stop editing')} ${cart.edit.number}?`, message: t('The bill stays as it was saved.'), ok: t('Cancel edit') }))) return focusSearch();
+            cart = fresh(); sel = -1; leaveEditUrl(); draw(); focusSearch();
         }
 
         async function hold() {
             if (busy || !cart.lines.length) return; // not while the same cart is being charged
+            if (cart.edit) return ui.toast(t('Update the bill or cancel the edit first.'), 'info');
             const tt = totals();
             try {
                 await api.post('/api/pos/held', { label: cart.customer ? cart.customer.name : cart.customerName !== 'Walk-in Customer' ? cart.customerName : `Held ${fmt.time(new Date())}`, total: tt.total, cart });
@@ -409,12 +583,12 @@ HP.page('/pos', {
             if (!cart.lines.length) return;
             const tt = totals();
             const cu = cart.customer || {};
-            const sale = { number: 'ESTIMATE', date: new Date(), customerName: cart.customer ? cart.customer.name : cart.customerName, customerPhone: cu.phone || '', customerAddress: cu.address || '', customerCity: cu.city || '', items: cart.lines.map((l, i) => ({ name: l.name, qty: l.qty, unitName: l.unitName, price: Math.round(l.price), mrp: Math.round(l.price), gross: tt.lines[i].gross, discount: tt.lines[i].discount, tax: tt.lines[i].tax, total: tt.lines[i].total, serial: l.serial })), subtotal: tt.subtotal, discount: tt.discount, tax: tt.tax, total: tt.total, payments: [] };
+            const sale = { number: 'ESTIMATE', date: new Date(), customerName: cart.customer ? cart.customer.name : cart.customerName, customerPhone: cu.phone || '', customerAddress: cu.address || '', customerCity: cu.city || '', items: cart.lines.map((l, i) => ({ name: l.name, qty: l.qty, unitName: l.unitName, price: Math.round(l.price), mrp: Math.round(l.price), gross: tt.lines[i].gross, discount: tt.lines[i].discount, tax: tt.lines[i].tax, total: tt.lines[i].total, serial: l.serial })), subtotal: tt.subtotal, discount: tt.discount, tax: tt.tax, roundOff: tt.roundOff, total: tt.total, payments: [] };
             HP.receipt.printSale(sale, { estimate: true });
         }
         function newCustomer() {
             ui.formDrawer({ title: 'Add Credit Customer', subtitle: 'Quick add — full details under Parties → Customers', submit: 'Add customer',
-                body: ui.grid(ui.field({ label: 'Name', name: 'name', required: true }), ui.field({ label: 'Phone', name: 'phone', half: true }), ui.field({ label: 'Credit Limit', name: 'creditLimit', money: true, half: true, help: 'Set to 0 for unlimited credit' }), ui.field({ label: 'Customer Group', name: 'group', type: 'select', options: [['RETAIL', 'Retail'], ['WHOLESALE', 'Wholesale'], ['VIP', 'VIP']] })),
+                body: ui.grid(ui.field({ label: 'Name', name: 'name', required: true }), ui.field({ label: 'Phone', name: 'phone', half: true }), boot.canSetCreditLimit !== false ? ui.field({ label: 'Credit Limit', name: 'creditLimit', money: true, half: true, help: 'Set to 0 for unlimited credit' }) : '', ui.field({ label: 'Customer Group', name: 'group', type: 'select', options: [['RETAIL', 'Retail'], ['WHOLESALE', 'Wholesale'], ['VIP', 'VIP']], help: 'Wholesale customers get wholesale prices' })),
                 async onSubmit(v, d) { const c = await api.post('/api/pos/customers', v); cart.customer = c; cart.mode = 'CREDIT'; d.close(); customerPrices(); draw(); ui.toast('Customer added'); } });
         }
         function posSettings() {
@@ -490,6 +664,7 @@ HP.page('/pos', {
         async function cancelSale() {
             if (!cart.lines.length || document.querySelector('#overlay-root .modal, #overlay-root .drawer')) return;
             await new Promise(r => setTimeout(r)); // the Esc that asked must not reach "Esc closes the top window" and shut this one
+            if (cart.edit) return cancelEdit();
             if (!(await ui.confirm({ title: t('Cancel this sale?'), message: t('Every item is removed from the bill.'), ok: t('Cancel sale'), danger: true }))) return focusSearch();
             cart = fresh(); sel = -1; draw(); focusSearch();
         }
@@ -531,6 +706,9 @@ HP.page('/pos', {
                 drawRight(); return;
             }
             if (d.charge !== undefined) return charge();
+            if (d.preview !== undefined) return previewBill();
+            if (d.round !== undefined) { cart.round = !cart.round; drawRight(); return; }
+            if (d.canceledit !== undefined) return cancelEdit();
             if (d.hold !== undefined) return hold();
             if (d.estimate !== undefined) return estimate();
             if (d.clear !== undefined) { if (await ui.confirm({ title: 'Clear the cart?', ok: 'Clear', danger: true })) { cart = fresh(); sel = -1; draw(); } return; }
@@ -596,9 +774,9 @@ HP.page('/pos', {
             if (key) { const again = right.querySelector(`[data-${key.replace(/[A-Z]/g, m => '-' + m.toLowerCase())}="${val}"]`) || right.querySelector(`[data-${key}]`); if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch { } } }
         }
         // keyboard: F1 search · F2 retail / wholesale · F3 walk-in / credit · F4 hold · F5 held sales · F8 discount · F9 paid ·
-        // F10 estimate · F12 or Ctrl + Enter complete the sale. A hardware scanner typing fast anywhere adds the product.
+        // F6 preview bill · F10 estimate · F12 or Ctrl + Enter complete the sale. A hardware scanner typing fast anywhere adds the product.
         let buf = '', last = 0, searchTimer = null;
-        const FKEYS = new Set(['F1', 'F2', 'F3', 'F4', 'F5', 'F8', 'F9', 'F10', 'F12']);
+        const FKEYS = new Set(['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F8', 'F9', 'F10', 'F12']);
         const onKey = e => {
             if (!document.body.contains(el)) return;
             const overlay = document.querySelector('#overlay-root .modal, #overlay-root .drawer');
@@ -612,6 +790,7 @@ HP.page('/pos', {
                 else if (e.key === 'F3') setMode(cart.mode === 'CREDIT' ? 'WALKIN' : 'CREDIT');
                 else if (e.key === 'F4') hold();
                 else if (e.key === 'F5') heldDrawer();
+                else if (e.key === 'F6') previewBill();
                 else if (e.key === 'F8') focusBox('[data-disc]');
                 else if (e.key === 'F9') focusPaid();
                 else if (e.key === 'F10') estimate();
@@ -636,6 +815,7 @@ HP.page('/pos', {
         document.addEventListener('keydown', onKey);
         draw();
         if (cart.customer) loadLastPrices(cart.customer.id);
+        if (query && query.edit) loadEdit(String(query.edit));
         setTimeout(() => left.querySelector('[data-search]')?.focus(), 50);
         return () => { document.removeEventListener('keydown', onKey); clearTimeout(searchTimer); if (HP.shell.setNavHidden) HP.shell.setNavHidden(false); if (seen) seen.disconnect(); if (custAc) custAc.destroy(); posDraft = cart.lines.length ? cart : null; };
     },

@@ -23,8 +23,18 @@
         return Math.round((factor - 1) * 100 * 10000) / 10000;
     }
 
+    // Round off (POS): the bill total taken DOWN to a multiple of roundTo rupees (1 = the paisa dropped). Returns the
+    // change in paisa: 0 or negative. A bill smaller than one step is left as it is (it would become 0).
+    function roundOff(total, roundTo) {
+        const step = Math.round((Number(roundTo) || 0) * 100);
+        const t = round(Number(total) || 0);
+        if (step <= 0 || t < step) return 0;
+        return -(t % step);
+    }
+
     // lines: [{ qty, price (paisa per unit), lineDiscount (paisa), taxRate (percent; 0 → defaultRate) }]
-    // opts: { discountType: 'AMOUNT'|'PERCENT', discountValue (rupees for AMOUNT, percent for PERCENT), defaultRate }
+    // opts: { discountType: 'AMOUNT'|'PERCENT', discountValue (rupees for AMOUNT, percent for PERCENT), defaultRate,
+    //         round: true + roundTo (rupees) = Round off: the total goes down to a round figure (roundOff ≤ 0 paisa) }
     // Prices exclude tax. The bill discount is shared over the lines in proportion to their value (the last line takes
     // the rounding rest, so the shares add up exactly), and tax is worked out per line on what is left.
     function bill(lines, opts) {
@@ -32,7 +42,8 @@
         const rows = (lines || []).map(l => {
             const gross = round(q3(l.qty) * (Number(l.price) || 0));
             const lineDiscount = Math.min(Math.max(round(Number(l.lineDiscount) || 0), 0), Math.max(gross, 0));
-            return { gross, lineDiscount, rate: Number(l.taxRate) > 0 ? Number(l.taxRate) : Number(o.defaultRate) || 0 };
+            // fixedRate: the line keeps exactly this rate, 0 included (a line carried over when a saved bill is edited)
+            return { gross, lineDiscount, rate: l.fixedRate ? Number(l.taxRate) || 0 : Number(l.taxRate) > 0 ? Number(l.taxRate) : Number(o.defaultRate) || 0 };
         });
         const afterLine = rows.reduce((s, r) => s + r.gross - r.lineDiscount, 0);
         let billDiscount = o.discountType === 'PERCENT'
@@ -40,31 +51,52 @@
             : toPaisa(o.discountValue);
         billDiscount = Math.min(Math.max(billDiscount, 0), Math.max(afterLine, 0));
 
-        // whole-paisa shares that add up exactly and never exceed what a line is worth (largest remainder: each line gets
-        // the floor of its exact share, the paisa left go to the biggest fractions; a tie goes to the later line).
-        // Half-up rounding per line with the rest on the last line could over-give and leave the last line a negative share.
-        const shares = rows.map(() => 0);
-        if (billDiscount && afterLine > 0) {
-            const exact = rows.map(r => billDiscount * (r.gross - r.lineDiscount) / afterLine);
-            exact.forEach((x, i) => { shares[i] = Math.max(Math.floor(x), 0); });
-            let left = billDiscount - shares.reduce((s, x) => s + x, 0);
-            const order = exact.map((x, i) => i).sort((a, b) => (exact[b] - shares[b]) - (exact[a] - shares[a]) || b - a);
-            for (const i of order) {
-                if (left <= 0) break;
-                if (shares[i] < rows[i].gross - rows[i].lineDiscount) { shares[i]++; left--; }
-            }
-        }
+        const shares = share(billDiscount, rows.map(r => r.gross - r.lineDiscount));
         const out = rows.map((r, i) => {
-            const share = shares[i];
-            const discount = r.lineDiscount + share;
+            const discount = r.lineDiscount + shares[i];
             const net = r.gross - discount;
             const tax = round(net * r.rate / 100);
-            return { gross: r.gross, discount, net, taxRate: r.rate, tax, total: net + tax };
+            return { gross: r.gross, discount, net, taxRate: r.rate, tax, total: net + tax, roundOff: 0 };
         });
         const subtotal = rows.reduce((s, r) => s + r.gross, 0);
         const discount = out.reduce((s, r) => s + r.discount, 0);
         const tax = out.reduce((s, r) => s + r.tax, 0);
-        return { lines: out, subtotal, discount, tax, total: subtotal - discount + tax };
+        // Round off: the bill total goes down to a round figure (subtotal − discount + tax + roundOff). It is shared out
+        // into the lines' totals like the bill discount, so the lines add up to the bill (a full return gives back exactly
+        // what was paid, and product-wise sales add up to the bill). A line's discount stays the discount given; its
+        // roundOff is its share, so gross − discount + tax + roundOff = total on every line.
+        const ro = o.round ? roundOff(subtotal - discount + tax, o.roundTo) : 0;
+        if (ro) share(-ro, out.map(r => r.total)).forEach((x, i) => { out[i].roundOff = -x; out[i].total -= x; });
+        return { lines: out, subtotal, discount, tax, roundOff: ro, total: subtotal - discount + tax + ro };
+    }
+
+    // whole-paisa shares of `amount` in proportion to `weights` that add up exactly and never exceed a weight (largest
+    // remainder: each gets the floor of its exact share, the paisa left go to the biggest fractions; a tie goes to the
+    // later one). Half-up rounding per line with the rest on the last line could over-give and leave a negative share.
+    function share(amount, weights) {
+        const out = weights.map(() => 0);
+        const total = weights.reduce((s, w) => s + Math.max(w, 0), 0);
+        if (!amount || total <= 0) return out;
+        const exact = weights.map(w => amount * Math.max(w, 0) / total);
+        exact.forEach((x, i) => { out[i] = Math.max(Math.floor(x), 0); });
+        let left = amount - out.reduce((s, x) => s + x, 0);
+        const order = exact.map((x, i) => i).sort((a, b) => (exact[b] - out[b]) - (exact[a] - out[a]) || b - a);
+        for (const i of order) {
+            if (left <= 0) break;
+            if (out[i] < weights[i]) { out[i]++; left--; }
+        }
+        return out;
+    }
+
+    // The discount a bill really gives, against the products' list prices: Σ (list price × qty) − what is charged before
+    // tax (after line discounts, the bill discount, a typed lower price and the round off). listGross: per line, the list
+    // price for the line's price mode × qty (paisa). → { list, charged, amount, pct } (pct with 2 decimals, rounded up so a
+    // limit is never passed by rounding). Used for the POS discount limit, on the screen and on the server.
+    function listDiscount(listGross, b) {
+        const list = (listGross || []).reduce((s, x) => s + Math.max(round(Number(x) || 0), 0), 0);
+        const charged = (b.lines || []).reduce((s, l) => s + (l.total - l.tax), 0);
+        const amount = Math.max(list - charged, 0);
+        return { list, charged, amount, pct: list > 0 && amount > 0 ? Math.ceil(amount / list * 10000 - 1e-9) / 100 : 0 };
     }
 
     // payments: [{ method, amount }]. Walk-in: change goes back for cash. Returns what is kept.
@@ -98,5 +130,5 @@
         return say(rs) + ' Rupees' + (ps ? ' and ' + two(ps) + ' Paisa' : '') + ' Only';
     }
 
-    return { round, q3, toPaisa, toRupees, effectiveRate, bill, settle, words };
+    return { round, q3, toPaisa, toRupees, effectiveRate, bill, roundOff, share, listDiscount, settle, words };
 });

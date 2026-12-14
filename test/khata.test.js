@@ -101,11 +101,15 @@ test('khata: receive, promises, reminders, SMS gateway (test mode), automatic re
         assert.ok(c.messages.length >= 2);
     });
 
-    await t.test('a cashier can receive at the counter but not change messaging', async () => {
-        const cashier = await h.user('CASHIER');
+    await t.test('the udhaar ledger is off for a cashier unless the admin gives "khata.view"', async () => {
+        const plain = await h.user('CASHIER');
+        assert.equal((await h.post('/api/khata/receive', { partyId: cust.id, amount: 50000 }, plain)).status, 403);
+        assert.equal((await h.get('/api/khata/summary', plain)).status, 403);
+        const cashier = await h.user('CASHIER', ['sales.create', 'khata.view']);
         const r = await h.post('/api/khata/receive', { partyId: cust.id, amount: 50000 }, cashier);
         assert.equal(r.status, 200, JSON.stringify(r.data));
         assert.equal(r.data.balance, 450000);
+        assert.equal((await h.put('/api/khata/messaging', { language: 'en' }, cashier)).status, 403);
     });
 
     await t.test('day close: expected cash = opening + in − out; counted difference saved', async () => {

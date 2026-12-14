@@ -32,7 +32,12 @@ const DEFAULTS = {
         terms: 'Goods once sold are not returnable without receipt.',
     },
     localization: { currencySymbol: 'Rs', currencyCode: 'PKR', language: 'en', timezone: 'Asia/Karachi', expiryReminderDays: 30, fiscalStartMonth: 7 },
-    pos: { allowNegativeStock: true, defaultMode: 'VISUAL', wholesaleMode: false },
+    // discountLimit: the most bill discount (percent of the bill) a user may give without the admin's password (0 = no
+    // limit; owners never asked). roundTo: Round off in the POS rounds the bill down to a multiple of this many rupees
+    // (0 = no Round off button). showProfitOnDashboard: Profit / Gross Profit cards on the dashboard (the reports keep them).
+    pos: { allowNegativeStock: true, defaultMode: 'VISUAL', wholesaleMode: false, discountLimit: 0, roundTo: 0, showProfitOnDashboard: true },
+    // automatic cloud backup of the shop's data (server): every day, the last keepDays copies kept
+    backup: { auto: true, keepDays: 7 },
     financialSetup: { done: false, openingCapital: 0, openingCash: 0 },
     // khata reminders: WhatsApp (one click, free) and SMS (automatic, through the shop's SMS gateway; the API key is a Secret)
     messaging: {

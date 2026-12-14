@@ -3,6 +3,7 @@
 //     shop's chosen hour — only for shops that switched SMS and automatic reminders on
 //   - SMS queued on desktop PCs (they cannot reach the gateway themselves) are sent once their rows have synced up
 //   - once a day: database housekeeping (services/maintenance.js) so the free 500 MB plan does not fill up
+//   - once a day per shop: the automatic cloud backup (services/cloud-backup.js), from 02:00 shop time, a few shops a tick
 // Each message is claimed by a conditional update first, so two server instances never send the same message twice.
 const { prisma, isDesktop } = require('../db');
 const settings = require('./settings');
@@ -12,6 +13,7 @@ const dates = require('../lib/dates');
 const { N } = require('../lib/money');
 const { promiseValues } = require('./khata');
 const maintenance = require('./maintenance');
+const cloudBackup = require('./cloud-backup');
 
 let timer = null;
 
@@ -67,6 +69,7 @@ function start(intervalMs = 5 * 60000) {
     const tick = async () => {
         try { await runOnce(); } catch (e) { console.error('scheduler:', e.message); }
         try { const m = await maintenance.daily(); if (m) console.log('maintenance:', JSON.stringify(m)); } catch (e) { console.error('maintenance:', e.message); }
+        try { const b = await cloudBackup.daily(); if (b) console.log('cloud backup:', JSON.stringify(b)); } catch (e) { console.error('cloud backup:', e.message); }
         timer = setTimeout(tick, intervalMs);
     };
     timer = setTimeout(tick, 15000);

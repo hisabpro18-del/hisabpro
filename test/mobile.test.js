@@ -212,7 +212,8 @@ test('phone app: udhaar given, goods received, vendor payment dates', async t =>
         await h.post('/api/finance/payments', { direction: 'OUT', partyId: v4.id, amount: 300000, method: 'CASH' });
         k = (await h.get('/api/khata/summary')).data.kpis; // no /dues call in between
         assert.equal(k.vendorDueToday, before - 1);
-        const cashier = await h.user('CASHIER');
+        assert.equal((await h.get('/api/khata/summary', await h.user('CASHIER'))).status, 403, 'the khata is off for a cashier by default');
+        const cashier = await h.user('CASHIER', ['sales.create', 'khata.view']); // given the khata, but not vendors or finance
         const ck = (await h.get('/api/khata/summary', cashier)).data.kpis;
         assert.equal(ck.vendorDuePending, undefined);
         assert.equal(ck.vendorDueWeek, undefined);

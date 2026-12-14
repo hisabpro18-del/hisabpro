@@ -11,18 +11,20 @@ const secret = () => {
     return config.JWT_SECRET;
 };
 
-// tv = the user's tokenVersion when signed; bumping it (password change, role change, disable) ends every older token
+// tv = the user's tokenVersion when signed; bumping it (password change, role change, disable) ends every older token.
+// k: 's' marks a session. Other signed tickets (the two-step sign-in ticket, admin approvals) carry their own kind and are
+// never accepted as a session; tokens made before 1.0.11 have no kind and still work until they expire (12 h).
 function signToken(user) {
-    return jwt.sign({ id: user.id, tid: user.tenantId || null, role: user.role, tv: user.tokenVersion || 0 }, secret(), { expiresIn: '12h' });
+    return jwt.sign({ k: 's', id: user.id, tid: user.tenantId || null, role: user.role, tv: user.tokenVersion || 0 }, secret(), { expiresIn: '12h' });
 }
 // The super admin working inside a client ("Open workspace"): acts as that client's owner for 2 hours
 function signWorkspaceToken(admin, tenantId) {
-    return jwt.sign({ id: admin.id, tid: tenantId, role: 'OWNER', tv: admin.tokenVersion || 0, imp: admin.id }, secret(), { expiresIn: '2h' });
+    return jwt.sign({ k: 's', id: admin.id, tid: tenantId, role: 'OWNER', tv: admin.tokenVersion || 0, imp: admin.id }, secret(), { expiresIn: '2h' });
 }
 
 // Requests that are not reads, but that a read-only client still needs (sign out, own password)
 const READ = new Set(['GET', 'HEAD', 'OPTIONS']);
-const READ_ONLY_ALLOWED = [/^\/api\/auth\/(logout|password)$/];
+const READ_ONLY_ALLOWED = [/^\/api\/auth\/(logout|password|profile|email|logout-others|2fa\/(setup|enable|disable))$/];
 
 // extra checks a desktop PC adds (offline too long, device revoked): set by src/sync/client.js
 let desktopGuard = null;
@@ -55,6 +57,7 @@ async function authenticate(req, res, next) {
     if (!token) return next(new HttpError(401, 'Please sign in.'));
     let p;
     try { p = jwt.verify(token, secret()); } catch { return next(new HttpError(401, 'Your session has ended. Please sign in again.')); }
+    if (p.k !== undefined && p.k !== 's') return next(new HttpError(401, 'Your session has ended. Please sign in again.')); // a ticket, not a session
 
     // user and client are read together (the token names both), and remembered for a few seconds: a screen asks for several
     // things at once, and each would otherwise wait for its own two database reads. A changed password or a removed user
@@ -67,7 +70,7 @@ async function authenticate(req, res, next) {
         if (user.role !== 'SUPER_ADMIN') return next(new HttpError(401, 'Your session has ended. Please sign in again.'));
         req.user = { id: user.id, email: user.email, name: user.name, role: 'OWNER', tenantId: p.tid, permissions: Perms.ALL, impersonatedBy: user.id, adminEmail: user.email };
     } else {
-        req.user = { id: user.id, email: user.email, name: user.name, role: user.role, tenantId: user.tenantId, permissions: user.role === 'OWNER' ? Perms.ALL : Perms.parse(user.permissions), mustChangePassword: user.mustChangePassword };
+        req.user = { id: user.id, email: user.email, name: user.name, role: user.role, tenantId: user.tenantId, permissions: user.role === 'OWNER' ? Perms.ALL : Perms.parse(user.permissions), mustChangePassword: user.mustChangePassword, photoUrl: user.photoUrl || '', totpOn: !!user.totpOn };
     }
 
     if (req.user.tenantId) {

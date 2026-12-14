@@ -44,7 +44,20 @@
         if (!!(HP.mobile && HP.mobile.on()) !== !!def.mobile) return navigate(HP.app.home(), { replace: true });
         const allowed = def.super ? s.role === 'SUPER_ADMIN' : (s.role !== 'SUPER_ADMIN' || s.impersonatedBy || s.tenantId)
             && (!def.perm || [].concat(def.perm).some(k => Perms.has(s, k)));
-        if (!allowed) return navigate(HP.app.home(), { replace: true });
+        if (!allowed) {
+            // an address typed or bookmarked for a screen this user may not open: say so (never show the screen; the
+            // server refuses its data too). The super admin outside a workspace goes back to administration.
+            if (def.super || s.role === 'SUPER_ADMIN') return navigate(HP.app.home(), { replace: true });
+            HP.shell.render(path);
+            document.title = `${HP.t('No access')} · ${s.tenant ? s.tenant.name : 'HisabPro'}`;
+            const home = HP.app.home();
+            document.getElementById('page').innerHTML = String(HP.html`<div class="card card-pad mx-auto mt-10 max-w-lg text-center">
+                <div class="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-bad-soft text-bad">${HP.icon('lock', 'w-6 h-6')}</div>
+                <div class="text-lg font-semibold">${HP.t('You do not have access to this page')}</div>
+                <p class="mt-1 text-sm text-muted">${HP.t('Ask the shop owner (admin) to give you this permission in Administration → Users.')}</p>
+                ${home !== path ? HP.html`<a href="${home}" data-link class="btn btn-primary mt-5">${HP.t('Go to my start page')}</a>` : ''}</div>`);
+            return;
+        }
         HP.shell.render(path, def);
         document.title = `${HP.t(def.title)} · ${s.tenant ? s.tenant.name : 'HisabPro'}`;
         // a fresh element per page, so listeners a page attached never pile up on the next one

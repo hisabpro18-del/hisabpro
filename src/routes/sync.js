@@ -16,6 +16,10 @@ const Access = require('../../public/js/shared/access');
 const { PULLABLE, PUSHABLE, delegate } = require('../sync/registry');
 const { toData, upsertRow } = require('../sync/apply');
 const { checkPassword } = require('./auth');
+const twoStep = require('../services/two-step');
+// what a PC receives of a user: everything it needs to sign in offline, but never the two-step secret (whoever copies a
+// PC's database file must not get the owners' authenticator seeds). A PC is trusted once it was set up with the code.
+const forPc = (tbl, row) => (tbl === 'User' ? { ...row, totpSecret: '' } : row);
 const { syncFloor } = require('../services/maintenance');
 
 const router = express.Router();
@@ -33,6 +37,13 @@ router.post('/device/activate', async (req, res) => {
     // same lock-out as signing in: this door must not allow guessing passwords without limit
     await checkPassword(user, String(req.body?.password || ''), req, email);
     if (!user.active) throw new HttpError(401, 'Wrong email or password.');
+    // two-step sign-in: setting up a PC downloads the whole shop, so the password alone is not enough either. A wrong code
+    // counts like a wrong password (lock-out) and a code works once (services/two-step.js). The PC is then a trusted
+    // device: it never receives the two-step secret, and signs in on it with the password.
+    if (user.totpOn && user.totpSecret) {
+        if (!String(req.body?.code || '').trim()) throw new HttpError(401, 'Enter the 6-digit two-step code from your authenticator app.');
+        await twoStep.verify(user, req.body.code, req, { what: 'setting up a PC', status: 401 });
+    }
     if (!user.tenantId) throw new HttpError(400, 'Use the shop owner\'s or a manager\'s account (not the administrator).');
     const perms = user.role === 'OWNER' ? Perms.ALL : Perms.parse(user.permissions);
     if (user.role === 'CASHIER' && !perms.includes('settings.manage')) throw new HttpError(403, 'Only the shop owner or a manager can set up a PC.');
@@ -144,7 +155,7 @@ router.get('/sync/pull', deviceAuth, async (req, res) => {
             if (tbl === 'User' && row.tenantId !== t) continue;
             if (tbl === 'Tenant' && row.id !== t) continue;
             if (tbl !== 'Tenant' && row.tenantId !== t) continue;
-            rows.push({ tbl, row });
+            rows.push({ tbl, row: forPc(tbl, row) });
         }
     }
     await prisma.device.update({ where: { id: req.device.id }, data: { lastSeenAt: new Date(), lastPullAt: new Date() } });
@@ -165,7 +176,7 @@ router.get('/sync/snapshot', deviceAuth, async (req, res) => {
     if (after) where.AND = [{ id: { gt: after } }];
     const rows = await prisma[delegate(tbl)].findMany({ where, orderBy: { id: 'asc' }, take: limit });
     await prisma.device.update({ where: { id: req.device.id }, data: { lastSeenAt: new Date() } });
-    res.json({ rows, more: rows.length === limit, next: rows.length ? rows[rows.length - 1].id : after });
+    res.json({ rows: rows.map(r => forPc(tbl, r)), more: rows.length === limit, next: rows.length ? rows[rows.length - 1].id : after });
 });
 
 module.exports = { router, mount: '/api', cloudOnly: true };

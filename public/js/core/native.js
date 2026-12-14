@@ -77,26 +77,137 @@
             return { c, g, H };
         } finally { box.remove(); }
     }
-    // a receipt as a PNG picture (to share on WhatsApp): sharp at 576 px wide, blank paper below the last line cut off
-    async function receiptImage(el) {
-        const dots = 576;
-        const { c, g, H } = await receiptCanvas(el, dots);
-        const used = EscPos.trim(EscPos.toMono(g.getImageData(0, 0, dots, H).data, dots, H), 16).height;
-        const out = document.createElement('canvas'); out.width = dots + 32; out.height = Math.min(H, used) + 16;
+    // ── the bill as it prints, as a picture / PDF (WhatsApp "Send bill", Save picture, Save PDF) ──
+    // Not the Bluetooth drawing above (that one forces a heavier phone font for the printer head): here the slip keeps the
+    // fonts, weights and layout of the printed bill, using the app's own .receipt styles, so the picture a customer gets
+    // on WhatsApp is the bill as printed — thermal 58 / 80 mm or the A4 page (Modern or Classic).
+    let pictureCssCache = null;
+    function pictureCss() {
+        if (pictureCssCache) return pictureCssCache;
+        const root = getComputedStyle(document.documentElement);
+        const vars = txt => txt.replace(/var\((--[\w-]+)\)/g, (m, k) => root.getPropertyValue(k).trim() || 'inherit');
+        const out = [];
+        const walk = rules => {
+            for (const rule of rules) {
+                if (rule.cssRules && !rule.selectorText) {
+                    // @layer blocks and screen media keep their .receipt rules; print-only rules are left out
+                    if (rule.media && /print/.test(rule.media.mediaText) && !/screen/.test(rule.media.mediaText)) continue;
+                    walk(rule.cssRules);
+                } else if (rule.selectorText && /\.receipt\b/.test(rule.selectorText)) out.push(vars(rule.cssText));
+            }
+        };
+        for (const sheet of document.styleSheets) { try { walk(sheet.cssRules); } catch { /* another site's sheet */ } }
+        // the base styles every page has (border-box sizing, no default margins, block pictures), then the receipt's own
+        pictureCssCache = `*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;border:0 solid}img,svg{display:block;vertical-align:middle}img{max-width:100%;height:auto}
+            table{border-collapse:collapse;text-indent:0;border-color:inherit}hr{height:0;color:inherit;border-top-width:1px}b,strong{font-weight:bolder}
+            ${out.join('\n')}`;
+        return pictureCssCache;
+    }
+    // the receipt element drawn on a white canvas `px` pixels wide (A4: the page width; thermal: the slip)
+    // (page: the PDF's A4 page — the Classic layout's totals sit at the foot of the page, as on the printed bill)
+    async function billCanvas(el, px, { page = false } = {}) {
+        const a4 = el.classList.contains('a4');
+        const box = document.createElement('div');
+        box.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff;pointer-events:none';
+        const clone = el.cloneNode(true);
+        if (a4) clone.style.width = '190mm'; // the printed A4 page's text width (its 10 mm margins are added around)
+        if (page && el.classList.contains('classic') && !el.classList.contains('pg-a5')) Object.assign(clone.style, { minHeight: '277mm', display: 'flex', flexDirection: 'column' });
+        box.appendChild(clone); document.body.appendChild(box);
+        try {
+            // the logo must have loaded before the slip is measured, or the picture is cut short at the bottom
+            await Promise.all([...clone.querySelectorAll('img')].map(i => (i.complete ? null : new Promise(r => { i.onload = i.onerror = r; setTimeout(r, 3000); }))));
+            // the font family the bill prints with on this computer (Consolas on Windows …), written on the slip itself
+            if (!clone.style.fontFamily) clone.style.fontFamily = getComputedStyle(clone).fontFamily;
+            const w = Math.max(1, clone.offsetWidth), h = Math.max(1, clone.offsetHeight);
+            const scale = px / w, H = Math.ceil(h * scale);
+            const body = new XMLSerializer().serializeToString(clone);
+            const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${H}" viewBox="0 0 ${w} ${h}"><foreignObject x="0" y="0" width="${w}" height="${h}"><div xmlns="http://www.w3.org/1999/xhtml" style="background:#fff;width:${w}px"><style>${pictureCss()}</style>${body}</div></foreignObject></svg>`;
+            const img = new Image();
+            await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('The bill picture could not be made.')); img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg); });
+            const c = document.createElement('canvas'); c.width = px; c.height = H;
+            const g = c.getContext('2d');
+            g.fillStyle = '#fff'; g.fillRect(0, 0, px, H);
+            g.drawImage(img, 0, 0, px, H);
+            return { c, a4, scale };
+        } finally { box.remove(); }
+    }
+    // the bill on paper: white margins around it like the printed page (thermal: a little; A4: 10 mm)
+    async function billPaper(el, opts) {
+        const a4 = el.classList.contains('a4');
+        const px = a4 ? 1436 : 576; // A4: 190 mm at about 190 dpi; thermal: the 203-dpi head's 576 dots (80 mm)
+        const { c } = await billCanvas(el, px, opts);
+        const pad = a4 ? Math.round(px * 10 / 190) : 16;
+        const out = document.createElement('canvas'); out.width = px + pad * 2; out.height = c.height + pad * 2;
         const o = out.getContext('2d');
         o.fillStyle = '#fff'; o.fillRect(0, 0, out.width, out.height);
-        o.drawImage(c, 0, 0, dots, out.height - 16, 16, 16, dots, out.height - 16);
-        return new Promise((res, rej) => out.toBlob(b => (b ? res(b) : rej(new Error('The picture could not be made.'))), 'image/png'));
+        o.drawImage(c, pad, pad);
+        return { canvas: out, a4 };
     }
+    const toBlob = (canvas, type, q) => new Promise((res, rej) => canvas.toBlob(b => (b ? res(b) : rej(new Error('The picture could not be made.'))), type, q));
+    // the bill as a PNG picture, exactly as printed
+    async function receiptImage(el) { return toBlob((await billPaper(el)).canvas, 'image/png'); }
+
+    // a PDF of the bill: A4 bills on A4 pages (a long bill continues on the next page), a thermal slip on one page as wide as
+    // the paper. A plain PDF made here (one JPEG picture per page), so it works the same in every browser and the PC app.
+    async function receiptPdf(el) {
+        const { canvas, a4 } = await billPaper(el, { page: true });
+        const MM = 72 / 25.4;
+        const pageW = a4 ? 210 * MM : 80 * MM;
+        const perPx = pageW / canvas.width; // points per picture pixel
+        const pageH = a4 ? 297 * MM : canvas.height * perPx;
+        const sliceH = Math.floor(pageH / perPx); // picture pixels on one page
+        const pages = [];
+        for (let y = 0; y < canvas.height; y += sliceH) {
+            const h = Math.min(sliceH, canvas.height - y);
+            const part = document.createElement('canvas'); part.width = canvas.width; part.height = h;
+            const g = part.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, part.width, h); g.drawImage(canvas, 0, y, part.width, h, 0, 0, part.width, h);
+            const jpeg = new Uint8Array(await (await toBlob(part, 'image/jpeg', 0.92)).arrayBuffer());
+            pages.push({ jpeg, w: part.width, h, pageW, pageH: a4 ? pageH : h * perPx, drawH: h * perPx });
+            if (!a4) break; // a thermal slip is one long page
+        }
+        return makePdf(pages);
+    }
+    // a minimal PDF 1.4: catalog, pages, and per page an image XObject (DCTDecode) drawn from the top-left corner
+    function makePdf(pages) {
+        const enc = new TextEncoder();
+        const parts = [], offsets = [];
+        let size = 0;
+        const add = x => { const b = typeof x === 'string' ? enc.encode(x) : x; parts.push(b); size += b.length; };
+        const obj = (n, body) => { offsets[n] = size; add(`${n} 0 obj\n`); body.forEach(add); add('\nendobj\n'); };
+        const f = v => (Math.round(v * 100) / 100).toString();
+        add('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+        const kids = pages.map((p, i) => `${3 + i * 3} 0 R`).join(' ');
+        obj(1, ['<< /Type /Catalog /Pages 2 0 R >>']);
+        obj(2, [`<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`]);
+        pages.forEach((p, i) => {
+            const pg = 3 + i * 3, im = pg + 1, ct = pg + 2;
+            const draw = `q ${f(p.pageW)} 0 0 ${f(p.drawH)} 0 ${f(p.pageH - p.drawH)} cm /Im0 Do Q`;
+            obj(pg, [`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${f(p.pageW)} ${f(p.pageH)}] /Resources << /XObject << /Im0 ${im} 0 R >> >> /Contents ${ct} 0 R >>`]);
+            obj(im, [`<< /Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n`, p.jpeg, '\nendstream']);
+            obj(ct, [`<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`]);
+        });
+        const n = 3 + pages.length * 3;
+        const xref = size;
+        add(`xref\n0 ${n}\n0000000000 65535 f \n`);
+        for (let i = 1; i < n; i++) add(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+        add(`trailer\n<< /Size ${n} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+        return new Blob(parts, { type: 'application/pdf' });
+    }
+    // a made file (picture, PDF) to the person: the Android app → share sheet; a browser / the PC app → saved (download)
+    async function keepFile(blob, filename) {
+        if (isApp()) return shareBlob(blob, filename);
+        ui.saveBlob(blob, filename);
+    }
+
     // share a receipt picture: the Android app → share sheet (choose WhatsApp); a phone browser → its share sheet;
     // a computer → copied, to paste (Ctrl+V) into the WhatsApp chat, or saved as a file when copying is not allowed
-    async function shareReceipt(el, name) {
-        const blob = await receiptImage(el);
+    async function shareReceipt(el, name, { blob: made, text } = {}) {
+        const blob = made || await receiptImage(el);
         const filename = `${String(name || 'bill').replace(/[^\w.-]+/g, '-')}.png`;
         if (isApp()) return shareBlob(blob, filename);
         const file = typeof File === 'function' ? new File([blob], filename, { type: 'image/png' }) : null;
-        if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
-            try { await navigator.share({ files: [file], title: name || 'Bill' }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+        if (file && navigator.canShare && navigator.canShare({ files: [file] }) && canShareFiles()) {
+            try { await navigator.share({ files: [file], title: name || 'Bill', ...(text ? { text } : {}) }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
         }
         try {
             await copyImage(blob);
@@ -106,6 +217,9 @@
             ui.toast(t('Bill picture saved. Attach it in the WhatsApp chat.'));
         }
     }
+    // a phone / tablet browser shares files to WhatsApp through its share sheet; a computer's browser offers a share sheet
+    // too (Windows), but there the clipboard (Ctrl+V into the open chat) is quicker and keeps the chat with the customer
+    const canShareFiles = () => !window.hpDesktop && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) && !!navigator.canShare;
     // a picture onto the clipboard: the Windows app through its own bridge (works even when the page is not focused),
     // a browser through the Clipboard API. Throws when neither can.
     async function copyImage(blob) {
@@ -344,6 +458,6 @@
     const forced = () => { try { return localStorage.getItem('hp.mobileMode') === '1'; } catch { return false; } };
     HP.mobile = { on: () => isApp() || forced() };
 
-    HP.native = { isApp, scan, choosePrinter, testPrint, print, systemPrint, shareBlob, receiptImage, shareReceipt, copyImage, versions, settingsCard, printer, paper, syncAlarms, refreshAlarms };
+    HP.native = { isApp, scan, choosePrinter, testPrint, print, systemPrint, shareBlob, receiptImage, receiptPdf, keepFile, canShareFiles, shareReceipt, copyImage, versions, settingsCard, printer, paper, syncAlarms, refreshAlarms };
     document.addEventListener('DOMContentLoaded', init);
 })();

@@ -1,5 +1,5 @@
-// Settings (Company Profile, Receipt & POS, Localization) and the read-only Users list of the client.
-// In HisabPro only the super admin creates and changes users, so /users only reads.
+// Settings (Company Profile, Receipt & POS, Localization), and the shop's Users (owner / User management) with the
+// approvals log.
 const express = require('express');
 const { prisma } = require('../db');
 const { HttpError, str, need, num, bool, oneOf, isEmail } = require('../lib/http');
@@ -12,7 +12,7 @@ const Perms = require('../../public/js/shared/permissions');
 const router = express.Router();
 router.use(authenticate);
 
-const EDITABLE = ['company', 'receipt', 'numbering', 'localization', 'pos'];
+const EDITABLE = ['company', 'receipt', 'numbering', 'localization', 'pos', 'backup'];
 const LOGO_MAX = 150 * 1024; // bytes of the image itself (kept small: the database plan is 500 MB)
 const has = (b, k) => b[k] !== undefined;
 
@@ -91,6 +91,15 @@ const READ = {
         if (has(b, 'allowNegativeStock')) o.allowNegativeStock = bool(b.allowNegativeStock);
         if (has(b, 'defaultMode')) o.defaultMode = oneOf(b.defaultMode, ['VISUAL', 'BARCODE'], 'Default POS mode');
         if (has(b, 'wholesaleMode')) o.wholesaleMode = bool(b.wholesaleMode);
+        if (has(b, 'discountLimit')) o.discountLimit = num(b.discountLimit === '' || b.discountLimit === null ? 0 : b.discountLimit, 'Discount limit (%)', { min: 0, max: 100, allowEmpty: false });
+        if (has(b, 'roundTo')) o.roundTo = Number(oneOf(String(b.roundTo), ['0', '1', '5', '10', '50', '100'], 'Round off'));
+        if (has(b, 'showProfitOnDashboard')) o.showProfitOnDashboard = bool(b.showProfitOnDashboard);
+        return o;
+    },
+    backup(b) {
+        const o = {};
+        if (has(b, 'auto')) o.auto = bool(b.auto);
+        if (has(b, 'keepDays')) o.keepDays = Number(oneOf(String(b.keepDays), ['3', '7', '14', '30'], 'Keep backups for'));
         return o;
     },
 };
@@ -100,30 +109,67 @@ router.get('/', requireTenant, async (req, res) => {
     res.json(Object.fromEntries(EDITABLE.map(k => [k, all[k]])));
 });
 
-// ── Users (read-only) with the role mix and the last 7 days of activity ──
-router.get('/users', can('settings.manage'), async (req, res) => {
+// ── Users: the shop's own user management (Administration → Users), for the owner and anyone given "User management".
+// The rules (no changing yourself, an owner always kept, a manager cannot give what they lack) are in
+// src/services/staff-users.js, shared with the HisabPro administrator's screen.
+const USERS = can('users.manage');
+const staff = require('../services/staff-users');
+const limits = require('../limits');
+const actorOf = req => ({ user: req.user, req });
+
+router.get('/users', USERS, async (req, res) => {
     const t = req.user.tenantId;
-    const users = await prisma.user.findMany({
-        where: { tenantId: t, deletedAt: null }, orderBy: [{ createdAt: 'asc' }],
-        select: { id: true, name: true, email: true, role: true, active: true, createdAt: true, lastLoginAt: true, permissions: true },
-    });
+    const users = await prisma.user.findMany({ where: { tenantId: t, deletedAt: null }, orderBy: [{ createdAt: 'asc' }] });
     const tz = (await settings.get(t, 'localization')).timezone;
     const today = dates.ymd(new Date(), tz);
     const r = dates.range('custom', { from: dates.addDays(today, -6), to: today, tz });
-    const [logins, sales] = await Promise.all([
+    const [logins, sales, usage] = await Promise.all([
         prisma.auditLog.findMany({ where: { tenantId: t, createdAt: { gte: r.from, lt: r.to }, action: 'auth.login' }, select: { action: true, createdAt: true } }),
         prisma.sale.findMany({ where: { tenantId: t, deletedAt: null, createdAt: { gte: r.from, lt: r.to } }, select: { createdAt: true } }),
+        limits.usage(t),
     ]);
     const logs = [...logins, ...sales.map(s => ({ action: 'sale', createdAt: s.createdAt }))];
     const activity = r.days.map(d => ({ day: d, label: new Date(d + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' }), signIns: 0, sales: 0 }));
     const byDay = Object.fromEntries(activity.map(a => [a.day, a]));
     for (const l of logs) { const a = byDay[dates.ymd(l.createdAt, tz)]; if (a) a[l.action === 'auth.login' ? 'signIns' : 'sales']++; }
     const roles = { OWNER: 0, MANAGER: 0, CASHIER: 0 };
-    for (const u of users) roles[u.role] = (roles[u.role] || 0) + 1;
+    for (const u of users) if (u.active) roles[u.role] = (roles[u.role] || 0) + 1;
     res.json({
-        users: users.map(u => ({ id: u.id, name: u.name, email: u.email, role: u.role, roleLabel: u.role === 'OWNER' ? 'Admin' : Perms.ROLE_LABEL[u.role] || u.role, active: u.active, createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, permissions: u.role === 'OWNER' ? Perms.ALL.length : Perms.parse(u.permissions).length })),
-        roles, activity,
+        users: users.map(u => ({ ...staff.view(u), self: u.id === req.user.id, canTouch: staff.mayTouchUser({ user: req.user }, u) })),
+        roles, activity, limit: usage.users,
+        // what this user may hand out (an owner: everything; a manager with User management: their own keys)
+        canGive: req.user.role === 'OWNER' ? Perms.ALL : req.user.permissions, isOwner: req.user.role === 'OWNER',
     });
+});
+router.post('/users', USERS, async (req, res) => res.json(await staff.create(actorOf(req), req.tenant, req.body || {})));
+router.patch('/users/:id', USERS, async (req, res) => res.json(await staff.update(actorOf(req), req.tenant, req.params.id, req.body || {})));
+router.post('/users/:id/reset-password', USERS, async (req, res) => res.json(await staff.resetPassword(actorOf(req), req.tenant, req.params.id, req.body?.password)));
+
+// ── Approvals log: every admin-password approval (and every wrong password) — who asked, who approved, when, why ──
+const APPROVAL_LABEL = { SALE_EDIT: 'Edit a bill', SALE_CANCEL: 'Cancel a bill', DISCOUNT: 'Discount above the limit', REFUND: 'Return / refund' };
+router.get('/users/approvals', USERS, async (req, res) => {
+    const t = req.user.tenantId;
+    const tz = (await settings.get(t, 'localization')).timezone;
+    const today = dates.ymd(new Date(), tz);
+    const from = dates.isDay(req.query.from) ? req.query.from : dates.addDays(today, -29);
+    const to = dates.isDay(req.query.to) ? req.query.to : today;
+    const r = dates.range('custom', { from, to, tz });
+    const where = { tenantId: t, action: { in: ['approval.granted', 'approval.failed'] }, createdAt: { gte: r.from, lt: r.to } };
+    if (req.query.status === 'granted') where.action = 'approval.granted';
+    else if (req.query.status === 'failed') where.action = 'approval.failed';
+    if (req.query.userId) where.userId = str(req.query.userId, 60);
+    const rows = await prisma.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, take: 1000 });
+    const kind = str(req.query.kind, 20).toUpperCase();
+    const list = rows.map(a => {
+        let d = {};
+        try { d = JSON.parse(a.details || '{}') || {}; } catch { d = {}; }
+        return {
+            id: a.id, at: a.createdAt, granted: a.action === 'approval.granted', action: d.action || '', label: APPROVAL_LABEL[d.action] || d.action || '',
+            ref: d.ref || '', refId: d.refId || null, requestedBy: d.requestedBy || a.userEmail, requestedById: d.requestedById || a.userId,
+            approvedBy: d.approvedBy || '', reason: d.reason || '', summary: a.summary, onPc: !!a.deviceId,
+        };
+    }).filter(x => !kind || x.action === kind);
+    res.json({ from, to, rows: list, counts: { granted: list.filter(x => x.granted).length, failed: list.filter(x => !x.granted).length } });
 });
 
 router.put('/:key', can('settings.manage'), async (req, res) => {
@@ -132,7 +178,7 @@ router.put('/:key', can('settings.manage'), async (req, res) => {
     const patch = READ[key](req.body || {});
     if (!Object.keys(patch).length) throw new HttpError(400, 'Nothing to save.');
     const saved = await settings.put(req.user.tenantId, key, patch);
-    const label = { company: 'Company Profile', receipt: 'Receipt & POS', numbering: 'Document numbering', localization: 'Localization', pos: 'POS preferences' }[key];
+    const label = { company: 'Company Profile', receipt: 'Receipt & POS', numbering: 'Document numbering', localization: 'Localization', pos: 'POS preferences', backup: 'Cloud backup' }[key];
     await audit(req, { action: 'settings.update', summary: `${label} settings changed (${Object.keys(patch).filter(k => k !== 'logo').concat(patch.logo !== undefined ? ['logo'] : []).join(', ')})` });
     res.json(saved);
 });

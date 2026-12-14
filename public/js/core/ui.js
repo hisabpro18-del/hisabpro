@@ -337,7 +337,16 @@
     const PALETTE = ['#6366f1', '#10b981', '#f59e0b', '#ef4444', '#0ea5e9', '#a855f7', '#ec4899', '#14b8a6', '#f97316', '#84cc16'];
 
     // ── CSV (client side, for lists already on screen) and printing ──
+    // CSV / Excel export is a permission of its own ("data.export"): without it the export buttons ([data-csv],
+    // [data-export]) are hidden (class no-export on <html>, set at sign-in) and an export never runs. The server also
+    // refuses its download endpoints.
+    const canExport = () => !!(HP.session && Perms.has(HP.session, 'data.export'));
+    function exportGuard() {
+        if (!document.getElementById('hp-no-export')) document.head.insertAdjacentHTML('beforeend', '<style id="hp-no-export">html.no-export [data-csv], html.no-export [data-export] { display: none !important; }</style>');
+        document.documentElement.classList.toggle('no-export', !!HP.session && !canExport());
+    }
     function csv(filename, header, rows) {
+        if (!canExport()) { toast(HP.t('Export needs the "CSV / Excel / PDF export" permission. Ask the shop owner.'), 'error'); return; }
         // a cell a spreadsheet could run as a formula (= + - @ tab CR first) gets a leading ' — but a real number such
         // as -1250.5 stays a number
         const NUM = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
@@ -415,5 +424,6 @@
         });
     }
 
-    HP.ui = { $, $$, on, mount, pageTables, repage, toast, fail, modal, drawer, backPressed, confirm, field, grid, section, readForm, formDrawer, pageHeader, statCard, badge, spinner, loading, empty, table, seg, tabs, menu, closeMenus, autocomplete, rangeButton, rangePopover, presetLabel, chart, PALETTE, csv, saveBlob, print, readImage, readFile, css };
+    HP.ui = { $, $$, on, mount, pageTables, repage, toast, fail, modal, drawer, backPressed, confirm, field, grid, section, readForm, formDrawer, pageHeader, statCard, badge, spinner, loading, empty, table, seg, tabs, menu, closeMenus, autocomplete, rangeButton, rangePopover, presetLabel, chart, PALETTE, csv, saveBlob, print, readImage, readFile, css, canExport, exportGuard };
+    HP.canExport = canExport;
 })();

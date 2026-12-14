@@ -197,7 +197,7 @@ HP.page('/admin/clients/:id', {
 
         async function users(box, c) {
             const list = await api.get(`/api/admin/clients/${id}/users`);
-            ui.mount(box, html`<div class="mb-4 flex justify-between"><p class="text-sm text-muted">Only the HisabPro administrator adds and changes users of a client.</p><button class="btn btn-primary" data-add>${icon('userPlus')}Add New User</button></div>
+            ui.mount(box, html`<div class="mb-4 flex justify-between"><p class="text-sm text-muted">The shop's owner can also add users and set permissions (Administration → Users), under the same rules.</p><button class="btn btn-primary" data-add>${icon('userPlus')}Add New User</button></div>
               ${ui.table({ rows: list, empty: 'No users.', columns: [
                 { label: 'User Profile', render: u => html`<div class="flex items-center gap-3"><div class="flex h-9 w-9 items-center justify-center rounded-full bg-accent-soft font-semibold text-accent">${(u.name || u.email).charAt(0).toUpperCase()}</div><div><div class="font-medium">${u.name || '—'}</div><div class="text-xs text-muted">${u.email}</div></div></div>` },
                 { label: 'Role', render: u => ui.badge(Perms.ROLE_LABEL[u.role], u.role === 'OWNER' ? 'accent' : 'gray', false) },

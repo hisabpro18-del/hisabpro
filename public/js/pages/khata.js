@@ -2,7 +2,8 @@
 // Shared dialogs are on HP.khata so the POS can use them too (receive udhaar at the counter, share a bill on WhatsApp).
 const { html, raw, icon, api, ui, fmt, t } = HP;
 const has = k => Perms.has(HP.session, k);
-const canManage = () => has('parties.manage') || has('finance.manage') || has('sales.create');
+// receiving udhaar and seeing balances needs the udhaar ledger permission (a cashier has only New sale by default)
+const canManage = () => has('khata.view') || has('parties.manage') || has('finance.manage');
 
 const TYPE = {
     OPENING: ['Opening balance', 'ابتدائی بقایا'], SALE: ['Sale (udhaar)', 'فروخت (ادھار)'], PAYMENT_IN: ['Payment received', 'وصولی'], SALE_RETURN: ['Return', 'واپسی'],
@@ -110,6 +111,138 @@ async function sendReminder(party, { kind = 'BALANCE_REMINDER', promise = null, 
     d.el.querySelector('[data-target]').addEventListener('change', e => HP.wa.setTarget(e.target.value));
 }
 
+// ── Send bill (WhatsApp) ──
+// The bill itself goes, exactly as it prints: a picture of the thermal slip, or of the A4 page (a PDF too), with a short
+// message (the shop's bill message without the item lines — the items are on the picture).
+//   computer (web, Windows app): the picture is copied as the chat opens → Ctrl+V in the chat pastes it, then Send
+//   Android app: Android's share sheet with the picture → WhatsApp → the customer
+//   phone browser: the browser's share sheet with the picture and the message
+// "Send as text" keeps the old item-by-item message (and SMS, when the shop has it).
+const BILL_DEFAULT = { // the messaging defaults, for a user who cannot read the shop's messaging settings
+    ur: 'محترم {name} 🌹\n\n{shop} سے آپ کا بل {number}\n🧾 کل رقم: {total}\n✅ ادا شدہ: {paid}\n📌 بقایا: {due}\n\n{items}\n\nشکریہ! 🙏',
+    en: 'Dear {name},\n\nYour bill {number} from {shop}\nTotal: {total}\nPaid: {paid}\nDue: {due}\n\n{items}\n\nThank you!',
+};
+function billTemplate(m, lang, withItems) {
+    const tpl = (m && m['bill' + (lang === 'ur' ? 'Ur' : 'En')]) || BILL_DEFAULT[lang === 'ur' ? 'ur' : 'en'];
+    if (!withItems || /\{items\}/.test(tpl)) return tpl; // without items: the {items} line is dropped by fill (null)
+    const lines = String(tpl || '').split('\n');
+    const last = lines.reduce((a, l, i) => (/\{(due|paid|total)\}/.test(l) ? i : a), lines.findIndex(l => l.includes('{number}')));
+    lines.splice(last < 0 ? lines.length : last + 1, 0, '', '{items}', '');
+    return lines.join('\n');
+}
+async function sendBill(sale, { phone = '' } = {}) {
+    let m = null;
+    try { m = await messaging(); } catch { /* the built-in message */ }
+    let lang = (m && m.language) || 'ur';
+    let paper = HP.receipt.shopA4() ? 'A4' : 'THERMAL';
+    const party = { id: sale.customerId || null, name: sale.customerName || 'Customer', phone: phone || sale.customerPhone || '', balance: sale.customerBalance !== undefined ? sale.customerBalance : Number(sale.due || 0) };
+    const rs = v => HP.wa.ltr(HP.wa.rs(v));
+    const vals = items => values(party, { number: HP.wa.ltr(sale.number), total: rs(sale.total), paid: rs(sale.paid), due: rs(sale.due), items });
+    const caption = () => HP.wa.fill(billTemplate(m, lang, false), vals(null));
+    const fullText = () => HP.wa.fill(billTemplate(m, lang, true), vals(HP.receipt.itemsText(sale, lang)));
+    const phoneShare = !app && HP.native.canShareFiles();
+    const computer = !app && !phoneShare;
+    const how = app ? t('Share the bill picture, choose WhatsApp, then the customer.')
+        : phoneShare ? t('Share the bill picture and choose WhatsApp: the message goes with it.')
+        : t('WhatsApp opens with this message and the bill picture is copied: in the chat press Ctrl+V, then Send.');
+    const fileName = ext => `${String(sale.number || 'bill').replace(/[^\w.-]+/g, '-')}.${ext}`;
+    const d = ui.modal({
+        title: t('Send bill on WhatsApp'), subtitle: `${party.name}${party.phone ? ' · ' + party.phone : ''} · ${sale.number}`, width: 600,
+        body: html`<div class="mb-3 flex flex-wrap items-center justify-between gap-2">${ui.seg('paper', [['THERMAL', t('Thermal slip')], ['A4', t('A4 page')]], paper)}${ui.seg('lang', [['ur', 'اردو'], ['en', 'English']], lang)}</div>
+          <div class="rounded-xl bg-slate-200 p-3 dark:bg-slate-800" style="max-height:330px;overflow:auto"><div data-pic class="flex min-h-[120px] items-center justify-center text-sm text-muted">${t('Making the bill picture…')}</div></div>
+          <div class="mt-3 grid gap-3 sm:grid-cols-2"><div><label class="label">${t('Mobile (WhatsApp)')}</label><input class="input" data-phone value="${party.phone || ''}" placeholder="0300-1234567"></div>
+            ${computer ? html`<div><label class="label">${t('Open WhatsApp in')}</label><select class="input" data-target><option value="app" ${HP.wa.target() === 'app' ? raw('selected') : ''}>WhatsApp app</option><option value="web" ${HP.wa.target() === 'web' ? raw('selected') : ''}>WhatsApp Web</option></select></div>` : ''}</div>
+          <div class="mt-3"><label class="label">${t('Message with the picture')}</label><textarea class="input font-sans" rows="4" data-text dir="auto">${caption()}</textarea></div>
+          <p class="help">${how}</p>`,
+        footer: html`<button class="btn btn-outline" data-savepic>${icon('image')}${app ? t('Share picture') : t('Save picture')}</button><button class="btn btn-outline me-auto" data-savepdf>${icon('download')}PDF</button>
+          <button class="btn btn-outline" data-astext title="${t('The old way: every item typed in the message')}">${t('Send as text')}</button>${m && m.smsEnabled ? html`<button class="btn btn-outline" data-sms>${icon('receipt')}SMS</button>` : ''}
+          <button class="btn btn-primary" data-send>${icon('arrowRight')}${t('Send bill')}</button>`,
+    });
+    const ta = d.el.querySelector('[data-text]'), picBox = d.el.querySelector('[data-pic]');
+    // the picture for each paper is made once; it is ready before the click, so the chat can open from the click itself
+    const made = {};
+    let blob = null;
+    const show = async () => {
+        blob = null;
+        picBox.textContent = t('Making the bill picture…');
+        try {
+            made[paper] = made[paper] || HP.receipt.billPicture(sale, { paper });
+            const b = await made[paper];
+            if (!d.el.isConnected) return;
+            blob = b;
+            const url = URL.createObjectURL(b);
+            picBox.innerHTML = '';
+            const img = document.createElement('img');
+            img.src = url; img.alt = sale.number || 'bill';
+            img.className = 'mx-auto bg-white shadow';
+            img.style.width = paper === 'A4' ? '100%' : '260px';
+            img.onload = () => setTimeout(() => URL.revokeObjectURL(url), 1000);
+            picBox.appendChild(img);
+        } catch (err) { delete made[paper]; picBox.textContent = err.message || t('The bill picture could not be made.'); }
+    };
+    show();
+    const log = (to, body) => api.post('/api/khata/messages/log', { partyId: party.id || null, kind: 'RECEIPT', to, body, refId: sale.id }).catch(() => {});
+    const phoneVal = () => d.el.querySelector('[data-phone]').value.trim();
+    d.el.addEventListener('click', async e => {
+        const seg = e.target.closest('[data-seg] [data-v]');
+        if (seg) {
+            const group = seg.closest('[data-seg]');
+            group.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === seg));
+            if (group.dataset.seg === 'lang') { lang = seg.dataset.v; ta.value = caption(); }
+            if (group.dataset.seg === 'paper' && paper !== seg.dataset.v) { paper = seg.dataset.v; show(); }
+            return;
+        }
+        const btn = e.target.closest('button');
+        if (!btn) return;
+        if (btn.matches('[data-send]')) {
+            if (!blob) return ui.toast(t('The bill picture is not ready yet. Try again in a moment.'), 'info');
+            const text = ta.value.trim(), to = phoneVal();
+            if (app) { try { await HP.native.shareBlob(blob, fileName('png')); log(to, text); } catch (err) { ui.fail(err); } return; }
+            if (phoneShare) {
+                try { await navigator.share({ files: [new File([blob], fileName('png'), { type: 'image/png' })], text }); log(to, text); d.close(); }
+                catch (err) { if (!(err && err.name === 'AbortError')) ui.fail(err); }
+                return;
+            }
+            if (!HP.wa.number(to)) { HP.wa.open(to, text); return; } // says what is wrong with the number
+            try { await HP.native.copyImage(blob); }
+            catch { ui.saveBlob(blob, fileName('png')); ui.toast(t('The picture could not be copied, so it was saved: attach it in the chat.'), 'info'); }
+            if (!HP.wa.open(to, text)) return;
+            ui.toast(t('Bill picture copied: in the WhatsApp chat press Ctrl+V, then Send.'));
+            log(to, text);
+            d.close();
+            return;
+        }
+        if (btn.matches('[data-savepic]')) {
+            if (!blob) return ui.toast(t('The bill picture is not ready yet. Try again in a moment.'), 'info');
+            try { await HP.native.keepFile(blob, fileName('png')); } catch (err) { ui.fail(err); }
+            return;
+        }
+        if (btn.matches('[data-savepdf]')) {
+            btn.disabled = true;
+            try { await HP.native.keepFile(await HP.receipt.billPdf(sale, { paper }), fileName('pdf')); } catch (err) { ui.fail(err); } finally { btn.disabled = false; }
+            return;
+        }
+        if (btn.matches('[data-astext]')) {
+            const text = fullText(), to = phoneVal();
+            if (!HP.wa.open(to, text)) return;
+            log(to, text);
+            d.close();
+            return;
+        }
+        if (btn.matches('[data-sms]')) {
+            const text = fullText();
+            if (text.length > 1000) return ui.toast(t('This message is too long for an SMS (1,000 letters at most). Send it on WhatsApp, or shorten it.'), 'error');
+            try {
+                const r = await api.post('/api/khata/messages/sms', { partyId: party.id || null, to: phoneVal(), kind: 'RECEIPT', body: text, refId: sale.id });
+                ui.toast(r.status === 'SENT' ? 'SMS sent' : r.status === 'LOGGED' ? 'SMS logged (test mode)' : r.status === 'QUEUED' ? 'SMS queued: it is sent when this PC is online' : `SMS failed: ${r.error}`, r.status === 'FAILED' ? 'error' : 'ok');
+                if (r.status !== 'FAILED') d.close();
+            } catch (err) { ui.fail(err); }
+        }
+    });
+    const tgt = d.el.querySelector('[data-target]');
+    if (tgt) tgt.addEventListener('change', e => HP.wa.setTarget(e.target.value));
+}
+
 async function receiveDialog(party, onDone) {
     let accounts = [];
     try { accounts = await api.get('/api/finance/accounts'); } catch { /* the cashier picks a method only */ }
@@ -201,11 +334,11 @@ function statementDialog(data, lang = 'en') {
     return m;
 }
 
-HP.khata = { sendReminder, receiveDialog, promiseDialog, printStatement, statementDialog, messaging, typeLabel };
+HP.khata = { sendReminder, sendBill, receiveDialog, promiseDialog, printStatement, statementDialog, messaging, typeLabel };
 
 // ───────── Khata Book ─────────
 HP.page('/khata', {
-    title: 'Khata Book', perm: ['parties.manage', 'sales.create', 'finance.manage'],
+    title: 'Khata Book', perm: 'khata.view',
     async render(el) {
         let data, q = '', show = 'OWING';
         const load = async () => { data = await api.get('/api/khata/summary'); draw(); };
@@ -253,7 +386,7 @@ HP.page('/khata', {
 
 // ───────── one customer's khata ─────────
 HP.page('/khata/c/:id', {
-    title: 'Customer khata', perm: ['parties.manage', 'sales.create', 'finance.manage'],
+    title: 'Customer khata', perm: 'khata.view',
     async render(el, { id }) {
         let data, tab = 'ledger', lq = '';
         const load = async () => { data = await api.get('/api/khata/customers/' + id); draw(); };
@@ -332,7 +465,7 @@ function messagesTable(list, withName) {
 
 // ───────── Promises & Reminders ─────────
 HP.page('/khata/reminders', {
-    title: 'Promises & Reminders', perm: ['parties.manage', 'finance.manage', 'sales.create'],
+    title: 'Promises & Reminders', perm: 'khata.view',
     async render(el, p, query) {
         let view = query.view || 'due', q = '', data, mode = 'promises';
         const load = async () => {
@@ -438,7 +571,7 @@ HP.page('/day-close', {
             const row = (l, v, cls2) => html`<div class="flex justify-between py-1.5 text-sm"><span class="text-muted">${l}</span><span class="font-medium tabular-nums ${cls2 || ''}">${v}</span></div>`;
             ui.mount(el.querySelector('[data-body]'), html`<div class="grid gap-6 lg:grid-cols-3">
               <div class="card card-pad lg:col-span-2"><div class="mb-4 grid gap-4 sm:grid-cols-4">
-                  ${ui.statCard({ label: 'Opening cash', value: fmt.money(d.opening), iconName: 'wallet', tone: 'gray' })}${ui.statCard({ label: 'Cash in', value: fmt.money(d.cashIn), iconName: 'arrowDown', tone: 'good', valueTone: 'good' })}
+                  ${d.scope === 'OWN' ? ui.statCard({ label: 'My counter today', value: HP.session.name || '', iconName: 'user', tone: 'gray' }) : ui.statCard({ label: 'Opening cash', value: fmt.money(d.opening), iconName: 'wallet', tone: 'gray' })}${ui.statCard({ label: 'Cash in', value: fmt.money(d.cashIn), iconName: 'arrowDown', tone: 'good', valueTone: 'good' })}
                   ${ui.statCard({ label: 'Cash out', value: fmt.money(d.cashOut), iconName: 'arrowUp', tone: 'bad', valueTone: 'bad' })}${ui.statCard({ label: 'Should be in drawer', value: fmt.money(d.expected), iconName: 'banknote', tone: 'accent', valueTone: 'accent' })}</div>
                 <div class="grid gap-6 sm:grid-cols-2"><div><div class="eyebrow mb-2">SALES</div>${row('Invoices', `${s.count}${s.first ? ` (${s.first} – ${s.last})` : ''}`)}${row('Total sales', fmt.money(s.total), 'text-good')}${row('Cash', fmt.money(s.byMethod.CASH || 0))}${row('Card', fmt.money(s.byMethod.CARD || 0))}${row('Bank', fmt.money(s.byMethod.BANK || 0))}${row('On udhaar (credit)', fmt.money(s.credit), 'text-warn')}</div>
                   <div><div class="eyebrow mb-2">OTHER MONEY</div>${row(`Returns (${d.returns.count})`, fmt.money(d.returns.total), 'text-bad')}${row(`Khata / payments received (${d.paymentsIn.count})`, fmt.money(d.paymentsIn.total), 'text-good')}${row(`Payments made (${d.paymentsOut.count})`, fmt.money(d.paymentsOut.total), 'text-bad')}${row(`Expenses (${d.expenses.count})`, fmt.money(d.expenses.total), 'text-bad')}</div></div></div>
@@ -487,7 +620,7 @@ function zReport(d, counted, diff, note) {
       <div style="text-align:center">${d.day} · ${HP.session.name || ''}</div><hr>
       ${row('Invoices', `${d.sales.count}`)}${d.sales.first ? row('From / to', `${d.sales.first} – ${d.sales.last}`) : ''}${row('Total sales', m(d.sales.total))}${row(' Cash', m(d.sales.byMethod.CASH || 0))}${row(' Card', m(d.sales.byMethod.CARD || 0))}${row(' Bank', m(d.sales.byMethod.BANK || 0))}${row(' Udhaar', m(d.sales.credit))}
       ${row('Returns', m(d.returns.total))}${row('Payments received', m(d.paymentsIn.total))}${row('Payments made', m(d.paymentsOut.total))}${row('Expenses', m(d.expenses.total))}<hr>
-      ${row('Opening cash', m(d.opening))}${row('Cash in', m(d.cashIn))}${row('Cash out', m(d.cashOut))}${row('Expected in drawer', m(d.expected))}${row('Counted', m(counted))}
+      ${d.scope === 'OWN' ? row('Counter', 'My counter (own sales)') : row('Opening cash', m(d.opening))}${row('Cash in', m(d.cashIn))}${row('Cash out', m(d.cashOut))}${row('Expected in drawer', m(d.expected))}${row('Counted', m(counted))}
       <div style="display:flex;justify-content:space-between;font-weight:700"><span>Difference</span><span>${diff === 0 ? 'EXACT' : (diff > 0 ? '+' : '') + m(diff)}</span></div>${note ? html`<hr><div>${note}</div>` : ''}
       <div style="margin-top:24px;border-top:1px solid #000;text-align:center">Signature</div></div>`);
 }

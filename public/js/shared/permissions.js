@@ -6,23 +6,27 @@
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
+    // Strict by default: a cashier starts with New sale only (their own bills). Everything sensitive (udhaar ledger and
+    // balances, cost prices and profit, stock editing, godowns, purchases, vendors, export, reports, settings, users) is
+    // off until the admin ticks it for that user. Editing or cancelling a bill without the key asks for the admin's
+    // password at the counter (an approval, written to the audit log).
     const GROUPS = [
-        { id: 'SALES', label: 'Sales', keys: [['sales.create', 'Create'], ['sales.view', 'View'], ['sales.delete', 'Returns & delete']] },
-        { id: 'INVENTORY', label: 'Inventory', keys: [['inventory.add', 'Add'], ['inventory.edit', 'Edit']] },
-        { id: 'PURCHASING', label: 'Purchasing & Parties', keys: [['purchases.manage', 'Purchases'], ['parties.manage', 'Customers & vendors']] },
-        { id: 'FINANCE', label: 'Finance', keys: [['finance.manage', 'Payments, banks, expenses']] },
+        { id: 'SALES', label: 'Sales', keys: [['sales.create', 'New sale (own sales)'], ['sales.view', "View all users' sales"], ['sales.edit', 'Edit sales'], ['sales.cancel', 'Cancel / delete sales'], ['sales.delete', 'Returns & refunds']] },
+        { id: 'INVENTORY', label: 'Inventory', keys: [['inventory.add', 'Add products'], ['inventory.edit', 'Stock edit & adjustment'], ['godowns.manage', 'Godown management'], ['cost.view', 'View cost price & profit']] },
+        { id: 'PURCHASING', label: 'Purchasing & Parties', keys: [['purchases.manage', 'Purchase entry'], ['vendors.manage', 'Vendor details'], ['parties.manage', 'Customers']] },
+        { id: 'FINANCE', label: 'Khata & Finance', keys: [['khata.view', 'Udhar ledger & customer balances'], ['finance.manage', 'Payments, banks, expenses']] },
         { id: 'HRM', label: 'HRM & Payroll', keys: [['hrm.manage', 'Manage']] },
-        { id: 'REPORTS', label: 'Reports', keys: [['reports.view', 'View']] },
-        { id: 'SETTINGS', label: 'Settings', keys: [['settings.manage', 'Manage']] },
+        { id: 'REPORTS', label: 'Reports', keys: [['reports.view', 'View reports'], ['data.export', 'CSV / Excel / PDF export']] },
+        { id: 'SETTINGS', label: 'Administration', keys: [['settings.manage', 'Settings'], ['users.manage', 'User management']] },
     ];
     const ALL = GROUPS.flatMap(g => g.keys.map(k => k[0]));
     const ROLES = ['OWNER', 'MANAGER', 'CASHIER'];
     const ROLE_LABEL = { SUPER_ADMIN: 'Super Admin', OWNER: 'Owner', MANAGER: 'Manager', CASHIER: 'Cashier' };
-    // what a new user of that role starts with (the super admin can change each one)
+    // what a new user of that role starts with (the admin can change each one)
     const PRESETS = {
         OWNER: ALL,
-        MANAGER: ALL.filter(k => k !== 'settings.manage'),
-        CASHIER: ['sales.create'], // the POS customer search / quick add needs only this; parties.manage edits balances and limits
+        MANAGER: ALL.filter(k => k !== 'settings.manage' && k !== 'users.manage'),
+        CASHIER: ['sales.create'], // sale, billing and their own bills only
     };
 
     const clean = list => ALL.filter(k => (Array.isArray(list) ? list : []).includes(k));

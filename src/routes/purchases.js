@@ -14,6 +14,7 @@ const dates = require('../lib/dates');
 const { listParties } = require('./parties');
 const Calc = require('../../public/js/shared/calc');
 
+const Perms = require('../../public/js/shared/permissions');
 const router = express.Router();
 router.use(authenticate);
 const MANAGE = can('purchases.manage');
@@ -67,8 +68,11 @@ function purchaseView(p) {
 }
 
 // suppliers for the purchase form (with what we owe each)
+// the vendor picker of a purchase: names for everyone who buys; balances and bank details only with "Vendor details"
 router.get('/vendors', MANAGE, async (req, res) => {
-    res.json(await listParties(req.user.tenantId, { type: 'VENDOR', q: str(req.query.q, 100) }));
+    const list = await listParties(req.user.tenantId, { type: 'VENDOR', q: str(req.query.q, 100) });
+    if (Perms.has(req.user, 'vendors.manage')) return res.json(list);
+    res.json(list.map(v => ({ id: v.id, type: v.type, name: v.name, phone: v.phone, contactPerson: v.contactPerson, paymentTerms: v.paymentTerms, active: v.active })));
 });
 
 router.get('/', MANAGE, async (req, res) => {

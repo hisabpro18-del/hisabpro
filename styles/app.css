@@ -153,7 +153,13 @@ body { @apply bg-canvas text-ink font-sans antialiased; font-size: 14px; }
 .receipt.cols .tot td:last-child { font-weight: 700; } /* the totals' amounts in bold, the rest thin */
 /* A4 invoice layout "Classic": printed, the totals sit at the foot of the page (a long bill simply runs on) */
 .receipt.a4.classic { -webkit-print-color-adjust: exact; print-color-adjust: exact; line-height: 1.35; }
+/* A4 Modern: the brand band behind the item headings prints even when the print dialog's "Background graphics" is off
+   (white headings on no band came out almost invisible) */
+.receipt.a4.modern { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 @media print { .receipt.a4.classic { min-height: 282mm; display: flex; flex-direction: column; } .receipt.a4.classic.pg-a5 { min-height: 194mm; } }
+/* A4 Modern on paper: the codes, signature and thank-you line sit at the foot of the page like a printed invoice, not
+   half-way down an empty sheet (a long bill simply flows onto the next page) */
+@media print { .receipt.a4.modern { min-height: 270mm; display: flex; flex-direction: column; } .receipt.a4.modern.pg-a5 { min-height: 184mm; } .receipt.a4.modern .a4-foot { margin-top: auto !important; padding-top: 24px; } }
 
 /* scrollbar */
 .thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }

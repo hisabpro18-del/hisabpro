@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('../config');
-const { prisma } = require('../db');
+const { prisma, Prisma } = require('../db');
 const state = require('./state');
 const { PUSHABLE, PULLABLE, delegate } = require('./registry');
 const { toData, upsertRow } = require('./apply');
@@ -53,10 +53,16 @@ async function ensureSchema() {
     const statements = sql.split(/\n-- @@\n/).map(x => x.replace(/^--.*$/gm, '').trim()).filter(Boolean);
     const run = stmt => (/^PRAGMA/i.test(stmt) ? prisma.$queryRawUnsafe(stmt) : prisma.$executeRawUnsafe(stmt));
     const isTable = stmt => /^PRAGMA/i.test(stmt) || /^CREATE TABLE IF NOT EXISTS "/.test(stmt);
+    const existed = new Set((await prisma.$queryRawUnsafe(`SELECT name FROM sqlite_master WHERE type='table'`)).map(r => r.name));
     // 1. tables (an existing one is left as it is)
     for (const stmt of statements.filter(isTable)) await run(stmt);
     // 2. an app update can bring new columns: add the ones an existing table is missing. SQLite cannot add a column with
     //    a non-constant default (CURRENT_TIMESTAMP) or NOT NULL without a default, so those get a constant one.
+    //    The cloud may already hold values for such a column (filled in when the cloud was updated, e.g. a product's
+    //    low-stock alert, or a bill cancelled in the cloud before this PC updated): the old app dropped them when it
+    //    pulled those rows. And rows of a table the old app did not know at all were skipped while its cursor moved on.
+    //    Both are fetched again after the update (see repull below).
+    const grew = {};
     for (const stmt of statements.filter(s => /^CREATE TABLE IF NOT EXISTS "/.test(s))) {
         const table = stmt.match(/^CREATE TABLE IF NOT EXISTS "([^"]+)"/)[1];
         const have = new Set((await prisma.$queryRawUnsafe(`PRAGMA table_info("${table}")`)).map(c => c.name));
@@ -65,6 +71,23 @@ async function ensureSchema() {
             const m = line.match(/^"([^"]+)"\s+(.*)$/);
             if (!m || have.has(m[1]) || /PRIMARY KEY/i.test(m[2])) continue;
             await prisma.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN "${m[1]}" ${columnForAdd(m[2])}`);
+            if (have.size && PULLABLE.has(table)) (grew[table] = grew[table] || []).push(m[1]);
+        }
+    }
+    if (have.length) {
+        const kv = await getKV().catch(() => ({}));
+        if (kv.deviceToken) { // an activated PC (a new one downloads everything anyway)
+            const jobs = readRepull(kv.repull);
+            const fresh = statements.map(x => (x.match(/^CREATE TABLE IF NOT EXISTS "([^"]+)"/) || [])[1]).filter(tbl => tbl && !existed.has(tbl) && PULLABLE.has(tbl));
+            for (const tbl of fresh) jobs[tbl] = { cols: null, after: '' };
+            for (const [tbl, cols] of Object.entries(grew)) {
+                const was = jobs[tbl];
+                // a table new to this PC is fetched whole anyway; an unfinished earlier fill starts again with every column
+                if (was && was.cols === null) continue;
+                jobs[tbl] = { cols: [...new Set([...(was ? was.cols : []), ...cols])], after: '' };
+            }
+            if (fresh.length || Object.keys(grew).length) await setKV({ repull: JSON.stringify(jobs) });
+            repullState = jobs;
         }
     }
     // 3. indexes, triggers and the rest (they may refer to the columns just added)
@@ -72,8 +95,37 @@ async function ensureSchema() {
     await setKV({ schemaVersion: version });
 }
 
+// ── after an app update: what to fetch from the cloud again (KV "repull") ──
+//   { [table]: { cols: null, after } }      a table new to this PC: every row of it (the old app skipped them)
+//   { [table]: { cols: [...], after } }     columns the update added: only those, and only where this PC still has the
+//                                           column's empty value (the cloud's own value fills it; nothing else changes)
+// `after` is the id of the last row done, saved after every page: an interrupted fetch goes on where it stopped.
+// Until a table's fill is done, a row of it this PC sends up leaves out the added columns that are still empty here, so
+// a local edit made meanwhile never wipes out the cloud's value (the cloud keeps the columns a row does not carry).
+const readRepull = v => { try { const o = JSON.parse(v || '{}'); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch { return {}; } };
+let repullState = {};
+const saveRepull = () => setKV({ repull: JSON.stringify(repullState) });
+// the empty value of a column (its default; null when it may be empty); undefined = cannot tell (now(), uuid())
+const FIELDS = Object.fromEntries(Prisma.dmmf.datamodel.models.map(m => [m.name, Object.fromEntries(m.fields.filter(f => f.kind === 'scalar').map(f => [f.name, f]))]));
+function blankOf(tbl, col) {
+    const f = (FIELDS[tbl] || {})[col];
+    if (!f) return undefined;
+    if (f.hasDefaultValue) return f.default !== null && typeof f.default === 'object' ? undefined : f.default;
+    return f.isRequired ? { String: '', Int: 0, Float: 0, BigInt: 0, Boolean: false }[f.type] : null;
+}
+function isBlank(tbl, col, v) {
+    const b = blankOf(tbl, col);
+    if (b === undefined) return true; // unknown: treated as not yet filled in
+    if (v === null || v === undefined) return b === null || b === undefined;
+    if (b === null) return false;
+    if (typeof b === 'boolean') return (v === true || v === 1 || v === '1' || v === 'true') === b;
+    if (typeof v === 'bigint' || typeof v === 'number' || ['Int', 'Float', 'BigInt'].includes((FIELDS[tbl][col] || {}).type)) return Number(v) === Number(b);
+    return String(v) === String(b);
+}
+
 async function loadState() {
     const kv = await getKV();
+    repullState = readRepull(kv.repull);
     // the server moved (e.g. to another region): a PC activated against an old address switches to the new one; its
     // device token stays valid (same database and secret)
     const old = String(process.env.HP_SERVER_REPLACES || '').split(/\s+/).filter(Boolean).map(u => u.replace(/\/+$/, ''));
@@ -117,12 +169,12 @@ async function http(method, p, body, timeoutMs = 15000) {
 }
 
 // ── activation (once, online) ──
-async function activate({ serverUrl, email, password, name }) {
+async function activate({ serverUrl, email, password, name, code }) {
     const url = String(serverUrl || '').trim().replace(/\/+$/, '');
     if (!/^https?:\/\//.test(url)) throw Object.assign(new Error('Enter the HisabPro server address, e.g. https://hisabpro.com'), { status: 400 });
     state.set({ serverUrl: url, token: '' });
     let r;
-    try { r = await http('POST', '/api/device/activate', { email, password, name, appVersion: APP_VERSION }, 20000); }
+    try { r = await http('POST', '/api/device/activate', { email, password, name, code, appVersion: APP_VERSION }, 20000); }
     catch (e) { throw Object.assign(new Error(e.name === 'AbortError' || !e.status ? 'Cannot reach that server. Check the address and the internet connection.' : e.message), { status: e.status || 503 }); }
     await setKV({ serverUrl: url, deviceToken: r.deviceToken, deviceId: r.device.id, deviceCode: r.device.code, deviceName: r.device.name, tenantId: r.tenant.id, shopName: r.tenant.name, cursor: 0, revoked: '0', activatedAt: new Date().toISOString() });
     await loadState();
@@ -145,6 +197,8 @@ async function push() {
             if (!seen.has(key) && PUSHABLE.has(e.tbl)) {
                 seen.add(key);
                 const row = await prisma[delegate(e.tbl)].findUnique({ where: { id: e.rowId } });
+                const job = row && repullState[e.tbl];
+                if (job && job.cols) for (const c of job.cols) if (isBlank(e.tbl, c, row[c])) delete row[c]; // the cloud keeps its value
                 if (row) {
                     const size = JSON.stringify(row, (k, v) => (typeof v === 'bigint' ? Number(v) : v)).length;
                     if (batch.length && bytes + size > 2_000_000) break; // keep each request under the server's body limit
@@ -221,13 +275,58 @@ async function resync(resyncCursor, tables) {
         }
     }
     const at = new Date().toISOString();
-    await setKV({ cursor: resyncCursor, lastResyncAt: at });
+    // a fresh copy of these tables makes their after-update fetch unnecessary
+    for (const tbl of tables) delete repullState[tbl];
+    await setKV({ cursor: resyncCursor, lastResyncAt: at, repull: JSON.stringify(repullState) });
     state.set({ cursor: resyncCursor, lastResyncAt: at });
+    return applied;
+}
+
+// After an app update (ensureSchema): fetch what the old app could not keep, a few pages per sync round so the normal
+// pull is never held up for long, the place saved after every page. A table new to this PC: its rows are applied like
+// any pull. Columns the update added: only where this PC still has the empty value, only those columns, so nothing this
+// PC changed is overwritten. The cursor stays where it is: cloud changes made meanwhile come with the normal pull.
+const REPULL_PAGES = Number(process.env.HP_REPULL_PAGES) || 5;
+async function fillColumns(tbl, cols, rows) {
+    if (!rows.length) return 0;
+    let n = 0;
+    const select = Object.fromEntries(['id', ...cols].map(c => [c, true]));
+    await prisma.$transaction(async tx => {
+        await tx.$executeRawUnsafe(`UPDATE "_flags" SET "v" = '1' WHERE "k" = 'applying'`);
+        for (const row of rows) {
+            const local = await tx[delegate(tbl)].findUnique({ where: { id: row.id }, select });
+            const data = toData(tbl, row);
+            if (!local) { await upsertRow(tx, tbl, data); n++; continue; } // not on this PC at all: the whole row
+            const fill = {};
+            for (const c of cols) if (c in data && isBlank(tbl, c, local[c]) && !isBlank(tbl, c, data[c])) fill[c] = data[c];
+            if (Object.keys(fill).length) { await tx[delegate(tbl)].update({ where: { id: row.id }, data: fill }); n++; }
+        }
+        await tx.$executeRawUnsafe(`UPDATE "_flags" SET "v" = '0' WHERE "k" = 'applying'`);
+    }, { timeout: 120000, maxWait: 30000 });
+    return n;
+}
+async function repull() {
+    let applied = 0, pages = 0;
+    for (const tbl of Object.keys(repullState)) {
+        const job = repullState[tbl];
+        if (!PULLABLE.has(tbl) || !job) { delete repullState[tbl]; await saveRepull(); continue; }
+        while (pages < REPULL_PAGES) {
+            const r = await http('GET', `/api/sync/snapshot?tbl=${encodeURIComponent(tbl)}&after=${encodeURIComponent(job.after || '')}`, undefined, 120000);
+            pages++;
+            applied += job.cols ? await fillColumns(tbl, job.cols, r.rows) : await applyRows(r.rows.map(row => ({ tbl, row })));
+            if (!r.more || !r.next) { delete repullState[tbl]; await saveRepull(); break; }
+            job.after = r.next;
+            await saveRepull();
+        }
+        if (pages >= REPULL_PAGES) break;
+    }
     return applied;
 }
 
 async function pull({ full } = {}) {
     let applied = 0;
+    // a failed page is tried again next round (from that page); the normal pull goes on meanwhile
+    try { applied += await repull(); } catch (e) { state.set({ repullError: e.message }); }
     for (let round = 0; round < (full ? 1000 : 50); round++) {
         const s = state.get();
         const r = await http('GET', `/api/sync/pull?cursor=${s.cursor}&limit=1000`, undefined, 60000);

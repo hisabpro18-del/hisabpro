@@ -4,8 +4,9 @@
 // stock is always a new IN / OUT slip for the difference — nothing is edited in place, so every change has a slip.
 const { html, raw, icon, api, ui, fmt, t } = HP;
 
-const VIEW_PERMS = ['inventory.add', 'inventory.edit', 'reports.view'];
-const canEdit = () => Perms.has(HP.session, 'inventory.add') || Perms.has(HP.session, 'inventory.edit');
+// Godown Management is its own permission ("Godown management"): the admin ticks it per user
+const VIEW_PERMS = ['godowns.manage'];
+const canEdit = () => Perms.has(HP.session, 'godowns.manage');
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16); }));
 const Q = v => fmt.qty(v);
 const q3 = v => Math.round((Number(v) || 0) * 1000) / 1000;
@@ -282,7 +283,7 @@ function addProductForm({ g, data, units, onDone }) {
             ${ui.field({ label: 'Quantity', name: 'qty', type: 'number', required: true, half: true, attr: { step: 'any', min: '0' } })}
             <div class="col-span-12 sm:col-span-6"><label class="label">${t('Unit')}</label><select class="input" name="unitId" data-unit></select></div>
             <div class="col-span-12 grid grid-cols-12 gap-4" data-newonly>
-              ${ui.field({ label: 'Purchase rate', name: 'cost', money: true, half: true })}
+              ${Perms.has(HP.session, 'cost.view') ? ui.field({ label: 'Purchase rate', name: 'cost', money: true, half: true }) : ''}
               ${ui.field({ label: 'Sale price', name: 'retailPrice', money: true, half: true })}</div>
             ${ui.field({ label: 'Sender / vendor', name: 'sender', placeholder: 'optional' })}
             ${ui.field({ label: 'Remarks', name: 'note', placeholder: 'optional' })}</div>`,

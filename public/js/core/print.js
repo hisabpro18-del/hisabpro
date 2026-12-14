@@ -9,13 +9,29 @@
     function renderCodes(root) {
         root.querySelectorAll('svg[data-barcode]').forEach(svg => { try { window.JsBarcode(svg, svg.dataset.barcode, { format: 'CODE128', height: 36, width: 1.4, displayValue: false, margin: 0 }); } catch { } });
         root.querySelectorAll('[data-qr]').forEach(el => {
-            try { const q = window.qrcode(0, 'M'); q.addData(el.dataset.qr); q.make(); el.innerHTML = q.createSvgTag({ cellSize: Number(el.dataset.qrCell) || 3, margin: 0 }); } catch { }
+            try { const q = window.qrcode(0, 'M'); q.addData(el.dataset.qr); q.make(); el.innerHTML = q.createSvgTag({ cellSize: Number(el.dataset.qrCell) || 3, margin: Number(el.dataset.qrMargin) || 0 }); } catch { }
         });
     }
     HP.ui.afterPrintRender = renderCodes;
 
-    // sale: as returned by /api/pos/sales (money in paisa); opts: { estimate, copyLabel, paper: 'A4' | 'THERMAL' (else the
-    // shop's Receipt & POS → paper) }
+    // what the bill is: a saved bill, an estimate, a bill preview (POS → Preview Bill, not saved yet), an edited bill, a
+    // cancelled bill. "TAX INVOICE" only while the shop prints its Tax ID / NTN (Receipt & POS → Show Tax ID): with it
+    // switched off the slip says INVOICE and shows no tax number anywhere.
+    function docOf(sale, opts, r, c) {
+        const draft = !!opts.draft;
+        const cancelled = !draft && (sale.status === 'CANCELLED' || !!sale.cancelledAt);
+        return {
+            draft, cancelled,
+            title: draft ? 'BILL PREVIEW' : opts.estimate ? 'ESTIMATE / QUOTATION' : r.showTaxId === false ? 'INVOICE' : 'TAX INVOICE',
+            number: draft ? '—' : sale.number,
+            revised: !draft && Number(sale.revision) > 0 ? `Revised (edit ${Number(sale.revision)})` : '',
+            ntn: r.showTaxId !== false && c.taxId ? c.taxId : '',
+            codes: !draft && !opts.estimate, // barcode / QR codes: never on a preview or an estimate
+        };
+    }
+
+    // sale: as returned by /api/pos/sales (money in paisa); opts: { estimate, draft, copyLabel, paper: 'A4' | 'THERMAL'
+    // (else the shop's Receipt & POS → paper) }
     function receipt(sale, opts = {}) {
         const st = S();
         const r = { ...(st.receipt || {}) }, c = st.company || {}, n = st.numbering || {};
@@ -27,24 +43,25 @@
         const savings = items.reduce((s, i) => s + Math.max(0, Number(i.mrp || 0) * Number(i.qty || 0) - Number(i.total || 0)), 0);
         const pay = (sale.payments || []);
         const shopName = c.name || (HP.session.tenant && HP.session.tenant.name) || '';
-        const title = opts.estimate ? 'ESTIMATE / QUOTATION' : 'TAX INVOICE';
+        const doc = docOf(sale, opts, r, c);
+        const title = doc.title;
         const brand = r.brandColor || '#4f46e5';
         const font = a4 ? `font-family:${r.font || 'Inter'}, Arial, sans-serif;` : '';
 
-        if (a4 && r.a4Layout === 'CLASSIC') return a4Classic(sale, opts, { r, c, n, m, shopName, items });
+        if (a4 && r.a4Layout === 'CLASSIC') return a4Classic(sale, opts, { r, c, n, m, shopName, items, doc });
         if (a4) {
-            return html`<div class="receipt a4" style="${font}">
+            return html`<div class="receipt a4 modern ${r.width === 'A5' ? 'pg-a5' : ''}" style="${font}">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;border-top:6px solid ${brand};padding-top:12px">
                 <div style="display:flex;gap:12px;align-items:center">${r.showLogo && c.logo ? html`<img src="${logoSrc(c.logo)}" style="height:64px;max-width:120px;object-fit:contain" alt="">` : ''}
-                  <div><div style="font-size:22px;font-weight:700">${shopName}</div><div>${c.address || ''}</div><div>${c.phone ? 'Tel: ' + c.phone : ''}${c.email ? ' · ' + c.email : ''}</div>${r.showTaxId && c.taxId ? html`<div>NTN: ${c.taxId}</div>` : ''}</div></div>
-                <div style="text-align:right"><div style="font-size:20px;font-weight:700;color:${brand}">${title}</div>${opts.estimate ? '' : html`<div>Invoice # <b>${sale.number}</b></div>`}<div>Date: ${HP.fmt.dateTime(sale.date || new Date())}</div>${opts.copyLabel ? html`<div>${opts.copyLabel}</div>` : ''}</div></div>
+                  <div><div style="font-size:22px;font-weight:700">${shopName}</div><div>${c.address || ''}</div><div>${c.phone ? 'Tel: ' + c.phone : ''}${c.email ? ' · ' + c.email : ''}</div>${doc.ntn ? html`<div>NTN: ${doc.ntn}</div>` : ''}</div></div>
+                <div style="text-align:right"><div style="font-size:20px;font-weight:700;color:${brand}">${title}</div>${opts.estimate ? '' : html`<div>Invoice # <b>${doc.number}</b></div>`}${doc.revised ? html`<div>${doc.revised}</div>` : ''}<div>Date: ${HP.fmt.dateTime(sale.date || new Date())}</div>${opts.copyLabel ? html`<div>${opts.copyLabel}</div>` : ''}${a4Mark(doc, sale)}</div></div>
               ${r.showCustomer ? html`<div style="margin:14px 0;padding:10px;background:#f8fafc;border-radius:6px"><b>Bill to:</b> ${sale.customerName || 'Walk-in Customer'}</div>` : ''}
               <table style="width:100%;border-collapse:collapse;margin-top:8px"><thead><tr style="background:${brand};color:#fff"><th style="text-align:left;padding:6px">#</th><th style="text-align:left;padding:6px">Item</th><th style="text-align:right;padding:6px">Qty</th><th style="text-align:right;padding:6px">Rate</th><th style="text-align:right;padding:6px">Amount</th></tr></thead>
                 <tbody>${items.map((i, k) => html`<tr style="border-bottom:1px solid #e5e7eb"><td style="padding:6px">${k + 1}</td><td style="padding:6px">${i.name}${i.serial ? html`<div style="font-size:11px;color:#555">S/N ${i.serial}</div>` : ''}</td><td style="text-align:right;padding:6px">${HP.fmt.qty(i.qty)} ${i.unitName || ''}</td><td style="text-align:right;padding:6px">${m(i.price)}</td><td style="text-align:right;padding:6px">${m(i.total)}</td></tr>`)}</tbody></table>
-              <div style="display:flex;justify-content:space-between;margin-top:12px;gap:24px">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-top:12px;gap:24px">
                 <div style="flex:1">${r.amountInWords ? html`<div><b>Amount in words:</b> ${Calc.words(sale.total)}</div>` : ''}${r.showBank && r.bankDetails ? html`<div style="margin-top:8px;white-space:pre-line"><b>Bank details:</b>\n${r.bankDetails}</div>` : ''}${r.showTerms && n.terms ? html`<div style="margin-top:8px;font-size:11px;color:#555">${n.terms}</div>` : ''}</div>
                 <table style="min-width:260px">${totalsRows(sale, m, savings, r)}</table></div>
-              <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:24px">${!opts.estimate ? html`<svg data-barcode="${sale.number}"></svg>` : html`<span></span>`}${r.showQr ? html`<div data-qr="${qrPayload(sale, c, r)}"></div>` : ''}${r.showSignature ? html`<div style="border-top:1px solid #000;width:180px;text-align:center;padding-top:4px">Authorised signature</div>` : ''}</div>
+              <div class="a4-foot" style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:24px">${doc.codes ? html`<svg data-barcode="${sale.number}"></svg>` : html`<span></span>`}${doc.codes ? a4Qr(sale, c, r) : ''}${r.showSignature ? html`<div style="border-top:1px solid #000;width:180px;text-align:center;padding-top:4px">Authorised signature</div>` : ''}</div>
               <div style="text-align:center;margin-top:16px">${n.footer || ''}</div></div>`;
         }
         // the logo is a block centred with margins: the app's base styles make every <img> a block, so text-align alone
@@ -55,10 +72,10 @@
         return html`<div class="receipt ${width}${cols ? ' cols' : ''}${r.darkText === true && r.boldText !== true ? ' dark' : ''}" style="padding:4px;${thermalStyle(r)}${cols ? `;font-family:${COLS_FONT}` : ''}">
             ${r.showLogo && c.logo ? thermalLogo(c.logo, r, cols) : ''}
             ${nameLine(r, c, shopName, size)}
-            ${c.address ? html`<div style="text-align:center">${c.address}</div>` : ''}${c.phone ? html`<div style="text-align:center">Tel: ${c.phone}</div>` : ''}${r.showTaxId && c.taxId ? html`<div style="text-align:center">NTN: ${c.taxId}</div>` : ''}
-            <div style="text-align:center;font-weight:700;margin-top:4px">${title}</div>
+            ${c.address ? html`<div style="text-align:center">${c.address}</div>` : ''}${c.phone ? html`<div style="text-align:center">Tel: ${c.phone}</div>` : ''}${doc.ntn ? html`<div style="text-align:center">NTN: ${doc.ntn}</div>` : ''}
+            <div style="text-align:center;font-weight:700;margin-top:4px">${title}</div>${thermalMark(doc, sale)}
             <hr>${r.showCashier ? html`<div style="display:flex;justify-content:space-between"><span>Cashier</span><span>${sale.cashierName || (HP.session && HP.session.name) || ''}</span></div>` : ''}
-            ${opts.estimate ? '' : html`<div style="display:flex;justify-content:space-between"><span>Bill No</span><b>${sale.number}</b></div>`}
+            ${opts.estimate ? '' : html`<div style="display:flex;justify-content:space-between"><span>Bill No</span><b>${doc.number}</b></div>${doc.revised ? html`<div style="text-align:right">${doc.revised}</div>` : ''}`}
             <div style="display:flex;justify-content:space-between"><span>Date</span><span>${HP.fmt.date(sale.date || new Date())}</span></div>
             <div style="display:flex;justify-content:space-between"><span>Time</span><span>${HP.fmt.time(sale.date || new Date())}</span></div>
             ${r.showCustomer ? html`<div style="display:flex;justify-content:space-between"><span>Customer</span><span>${sale.customerName || 'Walk-in Customer'}</span></div>` : ''}
@@ -71,12 +88,19 @@
             ${!opts.estimate && pay.length ? html`<hr>${pay.map(p => html`<div style="display:flex;justify-content:space-between"><span>${p.method === 'CASH' ? 'Cash Received' : p.method === 'CARD' ? 'Card' : 'Bank'}</span><span>${m(p.method === 'CASH' ? Number(p.amount) + Number(sale.change || 0) : p.amount)}</span></div>`)}${Number(sale.change) ? html`<div style="display:flex;justify-content:space-between"><span>Change</span><span>${m(sale.change)}</span></div>` : ''}` : ''}
             ${r.showBank && r.bankDetails ? html`<hr><div style="white-space:pre-line">${r.bankDetails}</div>` : ''}
             ${r.showTerms && n.terms ? html`<hr><div style="text-align:center">Terms & Conditions</div><div style="text-align:center">${n.terms}</div>` : ''}
-            ${!opts.estimate && r.showBarcode ? html`<div style="text-align:center;margin-top:8px"><svg data-barcode="${sale.number}" style="display:block;margin:0 auto;max-width:100%"></svg><div>${sale.number}</div></div>` : ''}
-            ${r.showQr && !whatsappBlock(c, r) ? html`<div style="display:flex;justify-content:center;margin-top:6px" data-qr="${qrPayload(sale, c, r)}"></div>` : ''}
+            ${doc.codes && r.showBarcode ? html`<div style="text-align:center;margin-top:8px"><svg data-barcode="${sale.number}" style="display:block;margin:0 auto;max-width:100%"></svg><div>${sale.number}</div></div>` : ''}
+            ${doc.codes && r.showQr && !whatsappBlock(c, r) ? html`<div style="display:flex;justify-content:center;margin-top:6px" data-qr="${qrPayload(sale, c, r)}"></div>` : ''}
             ${r.showSignature ? html`<div style="margin-top:24px;border-top:1px solid #000;text-align:center">Signature</div>` : ''}
             <div style="text-align:center;margin-top:6px">${n.footer || 'Thank you for shopping with us!'}</div>
-            ${whatsappBlock(c, r)}</div>`;
+            ${doc.draft ? '' : whatsappBlock(c, r)}</div>`;
     }
+
+    // under the title: a bill preview says it is not saved; a cancelled bill says so in a box (with the reason)
+    const thermalMark = (doc, sale) => (doc.draft ? html`<div style="text-align:center">(Not saved)</div>`
+        : doc.cancelled ? html`<div style="text-align:center;font-weight:700;border:2px solid #000;margin:4px 0 0;padding:1px 0">CANCELLED</div>${sale.cancelReason ? html`<div style="text-align:center">${sale.cancelReason}</div>` : ''}` : '');
+    // (A4 Classic is black and white like the rest of that layout; Modern marks a cancelled bill in red)
+    const a4Mark = (doc, sale, ink = '#b91c1c') => (doc.draft ? html`<div style="margin-top:4px;font-weight:700;font-size:12px">Not saved</div>`
+        : doc.cancelled ? html`<div style="display:inline-block;margin-top:6px;border:2px solid ${ink};color:${ink};font-weight:700;padding:2px 10px;letter-spacing:1px">CANCELLED</div>${sale.cancelReason ? html`<div style="font-size:11px;font-weight:400">${sale.cancelReason}</div>` : ''}` : '');
 
     // the shop's WhatsApp number in the form a wa.me link needs (923001234567), or '' when none is set
     function waDigits(c) {
@@ -87,6 +111,14 @@
         if (!/^\s*(\+|00)/.test(raw)) return ''; // without a country code wa.me cannot open the chat
         const d = raw.replace(/\D/g, '').replace(/^00/, '');
         return d.length >= 10 && d.length <= 15 ? d : '';
+    }
+    // A4 bill QR: the shop's WhatsApp chat when Company Profile has a WhatsApp number (the same code as the thermal slip,
+    // which any phone camera opens), else the Scan & Pay code when Show QR is on. A white border of 4 squares round it:
+    // phone cameras need that quiet zone to find a code (2026-12-14: shops said the A4 code did not scan).
+    function a4Qr(sale, c, r) {
+        const n = r.showWhatsappQr === false ? '' : waDigits(c);
+        if (n) return html`<div style="text-align:center;font-size:11px"><div data-qr="https://wa.me/${n}" data-qr-cell="4" data-qr-margin="4"></div><div>Scan to contact us on WhatsApp</div><div>+${n}</div></div>`;
+        return r.showQr ? html`<div data-qr="${qrPayload(sale, c, r)}" data-qr-cell="3" data-qr-margin="4"></div>` : '';
     }
     // bottom of a thermal receipt: a QR code that opens a WhatsApp chat with the shop (scanned with any phone camera)
     function whatsappBlock(c, r) {
@@ -191,17 +223,20 @@
 
     function totalsRows(sale, m, savings, r) {
         const row = (l, v, b) => html`<tr><td style="${b ? 'font-weight:700' : ''}">${l}</td><td style="text-align:right;${b ? 'font-weight:700' : ''}">${v}</td></tr>`;
-        return html`${row('Bill Amount', m(sale.subtotal))}${Number(sale.discount) ? row('Discount', '-' + m(sale.discount)) : ''}${Number(sale.tax) ? row('Tax', m(sale.tax)) : ''}
+        return html`${row('Bill Amount', m(sale.subtotal))}${Number(sale.discount) ? row('Discount', '-' + m(sale.discount)) : ''}${Number(sale.tax) ? row('Tax', m(sale.tax)) : ''}${roundRow(sale, m, row)}
           ${row('Net Payable', m(sale.total), true)}${Number(sale.paid) && Number(sale.due) ? row('Paid', m(sale.paid)) : ''}${Number(sale.due) ? row('Due (Udhar)', m(sale.due), true) : ''}
           ${r.showSavings && savings > 0 ? row('You saved', m(savings)) : ''}
           ${r.showPrevBalance && sale.customerId && sale.customerBalance !== undefined ? html`${row('Previous Balance', m(Number(sale.customerBalance) - Number(sale.due || 0)))}${row('Current Balance', m(sale.customerBalance), true)}` : ''}`;
     }
+    // POS → Round off: the bill taken down to a round figure; the difference shows just above the amount to pay
+    const roundText = (v, m) => (Number(v) < 0 ? '-' + m(-Number(v)) : m(v));
+    const roundRow = (sale, m, row) => (Number(sale.roundOff) ? row('Round Off', roundText(sale.roundOff, m)) : '');
     // ── A4 invoice layout "Classic" (Receipt & POS → A4 invoice layout) ──
     // Black and white like a distributor's bill: the shop at the top, Bill to on the left and the invoice number, date and
     // salesman on the right, a ruled table (CTN | Pcs when every line is in cartons or pieces, else Qty | Unit) with each
     // line's discount, and the totals with the amount in words at the foot of the page.
     const CTN = /^(ctn|ctns|carton|cartons)$/i, PCS = /^(pc|pcs|piece|pieces|no|nos)?$/i;
-    function a4Classic(sale, opts, { r, c, n, m, shopName, items }) {
+    function a4Classic(sale, opts, { r, c, n, m, shopName, items, doc }) {
         const B = 'border:1px solid #000;padding:4px 6px', H = `${B};font-weight:700;text-align:center;background:#fff`;
         const unit = i => String(i.unitName || '').trim();
         const split = items.length > 0 && items.every(i => CTN.test(unit(i)) || PCS.test(unit(i)));
@@ -225,11 +260,11 @@
         return html`<div class="receipt a4 classic ${r.width === 'A5' ? 'pg-a5' : ''}" style="font-family:Arial, Helvetica, 'HP Urdu', sans-serif;font-size:12px;color:#000">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px">
             <div>${r.showLogo && c.logo ? html`<img src="${logoSrc(c.logo)}" style="height:70px;max-width:160px;object-fit:contain" alt="">` : ''}</div>
-            <div style="text-align:right"><div style="font-size:24px;font-weight:700">${shopName}</div>${c.address ? html`<div>${c.address}</div>` : ''}${c.phone ? html`<div>Phone: ${c.phone}</div>` : ''}${c.whatsapp ? html`<div>WhatsApp: ${c.whatsapp}</div>` : ''}${r.showTaxId && c.taxId ? html`<div>NTN: ${c.taxId}</div>` : ''}</div></div>
+            <div style="text-align:right"><div style="font-size:24px;font-weight:700">${shopName}</div>${c.address ? html`<div>${c.address}</div>` : ''}${c.phone ? html`<div>Phone: ${c.phone}</div>` : ''}${c.whatsapp ? html`<div>WhatsApp: ${c.whatsapp}</div>` : ''}${doc.ntn ? html`<div>NTN: ${doc.ntn}</div>` : ''}</div></div>
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:24px;margin-top:14px">
             <div>${r.showCustomer !== false ? html`<div style="font-size:11px">Bill to</div><div style="font-size:14px;font-weight:700;text-transform:uppercase">${who}</div>${sale.customerAddress ? html`<div>${sale.customerAddress}</div>` : ''}${sale.customerCity ? html`<div>City: ${sale.customerCity}</div>` : ''}${sale.customerPhone ? html`<div>Phone #: ${sale.customerPhone}</div>` : ''}` : ''}</div>
-            <table style="border-collapse:collapse">${opts.estimate ? '' : kv('Invoice #:', sale.number)}${kv('Invoice Date:', HP.fmt.date(sale.date || new Date()))}${kv('Time:', HP.fmt.time(sale.date || new Date()))}${sale.cashierName || me ? kv('Salesman:', sale.cashierName || me) : ''}${opts.copyLabel ? kv('', opts.copyLabel) : ''}</table></div>
-          <div style="text-align:center;font-size:20px;font-weight:700;margin:8px 0 6px">${opts.estimate ? 'Estimate / Quotation' : 'Invoice'}</div>
+            <table style="border-collapse:collapse">${opts.estimate ? '' : kv('Invoice #:', doc.number)}${doc.revised ? kv('', doc.revised) : ''}${kv('Invoice Date:', HP.fmt.date(sale.date || new Date()))}${kv('Time:', HP.fmt.time(sale.date || new Date()))}${sale.cashierName || me ? kv('Salesman:', sale.cashierName || me) : ''}${opts.copyLabel ? kv('', opts.copyLabel) : ''}</table></div>
+          <div style="text-align:center;font-size:20px;font-weight:700;margin:8px 0 6px">${doc.draft ? 'Bill Preview' : opts.estimate ? 'Estimate / Quotation' : 'Invoice'}${doc.draft || doc.cancelled ? html`<div>${a4Mark(doc, sale, '#000')}</div>` : ''}</div>
           <table style="width:100%;border-collapse:collapse">
             <thead><tr><th style="${H};width:32px" rowspan="2">Sr</th>${split ? html`<th style="${H};width:48px" rowspan="2">CTN</th><th style="${H};width:48px" rowspan="2">Pcs</th>` : html`<th style="${H};width:56px" rowspan="2">Qty</th><th style="${H};width:52px" rowspan="2">Unit</th>`}
               <th style="${H};text-align:left" rowspan="2">Product Name</th><th style="${H};width:80px" rowspan="2">Rate</th><th style="${H}" colspan="2">Discount</th>${tax ? html`<th style="${H};width:70px" rowspan="2">Tax</th>` : ''}<th style="${H};width:96px" rowspan="2">Total</th></tr>
@@ -238,7 +273,7 @@
           <div style="flex:1"></div>
           <div style="margin-top:18px;border-top:1px solid #000;padding-top:8px">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">
-              <div style="display:flex;gap:14px;flex:none">${cell('Gross Amt', m(sumGross))}${cell('Discount', m(sumDisc))}${tax ? cell('Tax', m(sale.tax)) : ''}${Number(sale.paid) && Number(sale.due) ? html`${cell('Paid', m(sale.paid))}${cell('Due (Udhar)', m(sale.due))}` : ''}</div>
+              <div style="display:flex;gap:14px;flex:none">${cell('Gross Amt', m(sumGross))}${cell('Discount', m(sumDisc))}${tax ? cell('Tax', m(sale.tax)) : ''}${Number(sale.roundOff) ? cell('Round Off', roundText(sale.roundOff, m)) : ''}${Number(sale.paid) && Number(sale.due) ? html`${cell('Paid', m(sale.paid))}${cell('Due (Udhar)', m(sale.due))}` : ''}</div>
               <div style="text-align:right;flex:1"><div style="display:flex;gap:16px;justify-content:flex-end;align-items:baseline"><span style="font-weight:700;font-size:14px">Net Amount</span><span style="font-weight:700;font-size:20px">${m(sale.total)}</span></div>
                 <div style="font-weight:700;font-size:12px">${Calc.words(sale.total)}</div></div></div>
             ${bal ? html`<div style="display:flex;justify-content:flex-end;gap:18px;margin-top:6px">${cell('Previous Balance', m(Number(sale.customerBalance) - Number(sale.due || 0)))}${cell('This Bill (due)', m(sale.due || 0))}${cell('Current Balance', m(sale.customerBalance), true)}</div>` : ''}
@@ -271,43 +306,49 @@
         const more = [];
         if (Number(sale.discount)) more.push(`${ur ? '🏷️ رعایت' : 'Discount'}: ${HP.wa.ltr('-' + HP.wa.rs(sale.discount))}`);
         if (Number(sale.tax)) more.push(`${ur ? '🧮 ٹیکس' : 'Tax'}: ${rs(sale.tax)}`);
+        if (Number(sale.roundOff)) more.push(`${ur ? '🔘 راؤنڈ آف' : 'Round Off'}: ${HP.wa.ltr((Number(sale.roundOff) < 0 ? '-' : '') + HP.wa.rs(Math.abs(Number(sale.roundOff))))}`);
         return [ur ? '🛒 اشیاء:' : 'Items:', ...lines, ...(more.length ? ['', `${ur ? '📋 ذیلی کل' : 'Subtotal'}: ${rs(sale.subtotal)}`, ...more] : [])].join('\n');
     }
-    // the WhatsApp "Send bill" dialog with every item of the bill, not only its total
+    // the WhatsApp "Send bill" dialog: the bill itself goes, as it prints (picture / PDF), with a short message
     function sendWhatsApp(sale, phone) {
+        if (HP.khata && HP.khata.sendBill) return HP.khata.sendBill(sale, { phone });
         const r = v => HP.wa.ltr(HP.wa.rs(v));
         return HP.khata.sendReminder({ id: sale.customerId || null, name: sale.customerName || 'Customer', phone: phone || sale.customerPhone || '', balance: sale.customerBalance !== undefined ? sale.customerBalance : Number(sale.due || 0) },
             { kind: 'RECEIPT', refId: sale.id, extra: lang => ({ number: HP.wa.ltr(sale.number), total: r(sale.total), paid: r(sale.paid), due: r(sale.due), items: itemsText(sale, lang) }), slip: HP.native ? () => slipImage(sale) : null });
     }
-    // the bill's thermal slip as a PNG picture (drawn off screen)
-    async function slipImage(sale, estimate) {
+    // the bill drawn off screen exactly as it prints on `paper` ('A4' | 'THERMAL'; else the shop's own), handed to fn
+    async function withBill(sale, opts, fn) {
         const box = document.createElement('div');
         box.style.cssText = 'position:fixed;left:-20000px;top:0';
-        box.innerHTML = String(receipt(sale, { estimate }));
+        box.innerHTML = String(receipt(sale, opts));
         document.body.appendChild(box);
-        try { renderCodes(box); return await HP.native.receiptImage(box.querySelector('.receipt')); }
+        try { renderCodes(box); return await fn(box.querySelector('.receipt')); }
         finally { box.remove(); }
     }
-    // a picture of the receipt (logo, items, totals) for the share sheet / clipboard
-    async function sharePicture(sale, estimate) {
-        const box = document.createElement('div');
-        box.style.cssText = 'position:fixed;left:-20000px;top:0';
-        box.innerHTML = String(receipt(sale, { estimate }));
-        document.body.appendChild(box);
-        try { renderCodes(box); await HP.native.shareReceipt(box.querySelector('.receipt'), sale.number || 'bill'); }
+    // the bill as a PNG picture / a PDF, as printed (thermal slip, or the A4 page in the shop's A4 layout)
+    const billPicture = (sale, { paper, estimate } = {}) => withBill(sale, { estimate, paper }, el => HP.native.receiptImage(el));
+    const billPdf = (sale, { paper, estimate } = {}) => withBill(sale, { estimate, paper }, el => HP.native.receiptPdf(el));
+    const slipImage = (sale, estimate) => billPicture(sale, { estimate });
+    // a picture of the bill for the share sheet / clipboard
+    async function sharePicture(sale, estimate, paper) {
+        try { await withBill(sale, { estimate, paper }, el => HP.native.shareReceipt(el, sale.number || 'bill')); }
         catch (e) { HP.ui.fail(e); }
-        finally { box.remove(); }
     }
 
     // a receipt preview inside a modal (white paper on grey)
-    function preview(sale, { title, onNew, estimate, phone } = {}) {
+    // draft: POS → Preview Bill before the sale is saved: the bill as it will print, marked "Bill preview (not saved)",
+    // with Back to bill (correct it) and, when onFinal is given, Final Print (saves and prints)
+    function preview(sale, { title, onNew, estimate, phone, draft, onFinal } = {}) {
         // Print Thermal / Print A4 for this bill whatever the shop's usual paper; a long bill (more than 8 items) suggests A4
         const n = (sale.items || []).length, many = n > 8;
+        const footer = draft
+            ? html`<button class="btn btn-outline me-auto" data-close>${HP.icon('chevronLeft')}${HP.t('Back to bill')}</button>${onFinal ? html`<button class="btn btn-primary" data-final>${HP.icon('printer')}${HP.t('Final Print')}</button>` : ''}`
+            : html`${!estimate && HP.khata ? html`<button class="btn btn-outline" data-wa>${HP.icon('arrowRight')}WhatsApp</button>` : ''}${HP.native ? html`<button class="btn btn-outline me-auto" data-pic title="Share the bill as a picture">${HP.icon('image')}Picture</button>` : ''}<button class="btn btn-outline" data-print="THERMAL">${HP.icon('printer')}${HP.t('Print Thermal')}</button><button class="btn ${many ? 'btn-accent' : 'btn-outline'}" data-print="A4" title="${many ? HP.t('More than 8 items: A4 suggested') : ''}">${HP.icon('printer')}${HP.t('Print A4')}</button>${onNew ? html`<button class="btn btn-primary" data-new>New Sale</button>` : html`<button class="btn btn-primary" data-close>Close</button>`}`;
         const m = HP.ui.modal({
-            title: title || sale.number, width: 560,
-            body: html`${many ? html`<div class="mb-2 flex items-center gap-1.5 text-xs text-muted">${HP.icon('info', 'w-3.5 h-3.5')}${n} ${HP.t('items: Print A4 is easier to read')}</div>` : ''}<div class="rounded-xl bg-slate-200 p-4 dark:bg-slate-800"><div class="mx-auto bg-white p-3 shadow" style="width:fit-content">${receipt(sale, { estimate })}</div></div>`,
-            footer: html`${!estimate && HP.khata ? html`<button class="btn btn-outline" data-wa>${HP.icon('arrowRight')}WhatsApp</button>` : ''}${HP.native ? html`<button class="btn btn-outline me-auto" data-pic title="Share the bill as a picture">${HP.icon('image')}Picture</button>` : ''}<button class="btn btn-outline" data-print="THERMAL">${HP.icon('printer')}${HP.t('Print Thermal')}</button><button class="btn ${many ? 'btn-accent' : 'btn-outline'}" data-print="A4" title="${many ? HP.t('More than 8 items: A4 suggested') : ''}">${HP.icon('printer')}${HP.t('Print A4')}</button>${onNew ? html`<button class="btn btn-primary" data-new>New Sale</button>` : html`<button class="btn btn-primary" data-close>Close</button>`}`,
-            onClose: onNew,
+            title: title || (draft ? HP.t('Bill preview') : sale.number), width: 560,
+            body: html`${many && !draft ? html`<div class="mb-2 flex items-center gap-1.5 text-xs text-muted">${HP.icon('info', 'w-3.5 h-3.5')}${n} ${HP.t('items: Print A4 is easier to read')}</div>` : ''}<div class="rounded-xl bg-slate-200 p-4 dark:bg-slate-800"><div class="mx-auto bg-white p-3 shadow" style="width:fit-content">${receipt(sale, { estimate, draft })}</div></div>`,
+            footer,
+            onClose: draft ? undefined : onNew,
         });
         renderCodes(m.el);
         m.el.querySelectorAll('[data-print]').forEach(b => b.addEventListener('click', () => printSale(sale, { estimate, paper: b.dataset.print })));
@@ -316,6 +357,7 @@
         const pic = m.el.querySelector('[data-pic]');
         if (pic) pic.addEventListener('click', async () => { pic.disabled = true; try { await sharePicture(sale, estimate); } finally { pic.disabled = false; } });
         const nb = m.el.querySelector('[data-new]'); if (nb) nb.addEventListener('click', () => m.close());
+        const fin = m.el.querySelector('[data-final]'); if (fin) fin.addEventListener('click', () => { m.close(); onFinal(); });
         return m;
     }
 
@@ -354,5 +396,5 @@
     // "Print receipt after saving" — remembered on this computer, on unless switched off
     const autoPayPrint = v => { try { if (v === undefined) return localStorage.getItem('hp.payPrint') !== '0'; localStorage.setItem('hp.payPrint', v ? '1' : '0'); } catch { return true; } };
 
-    HP.receipt = { warm, logoSrc, receipt, printSale, preview, renderCodes, whatsappBlock, waDigits, sendWhatsApp, sharePicture, itemsText, paymentReceipt, printPayment, autoPayPrint };
+    HP.receipt = { warm, logoSrc, receipt, printSale, preview, renderCodes, whatsappBlock, waDigits, sendWhatsApp, sharePicture, billPicture, billPdf, shopA4: () => shopA4(S().receipt || {}), itemsText, paymentReceipt, printPayment, autoPayPrint };
 })();

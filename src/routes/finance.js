@@ -10,6 +10,7 @@ const ledger = require('../services/ledger');
 const treasury = require('../services/treasury');
 const numbering = require('../services/numbering');
 const K = require('../services/khata');
+const Perms = require('../../public/js/shared/permissions');
 const settings = require('../services/settings');
 const dates = require('../lib/dates');
 const { listParties } = require('./parties');
@@ -79,7 +80,11 @@ async function assertAccountNameFree(t, name, exceptId) {
     if (hits.some(h => h.name.trim().toLowerCase() === name.toLowerCase())) throw new HttpError(400, `An account named "${name}" already exists.`);
 }
 
-router.get('/accounts', ACCOUNTS_READ, async (req, res) => res.json(await accountList(req.user.tenantId)));
+// the POS and purchases pick an account to pay into / from; only finance sees how much is in each
+router.get('/accounts', ACCOUNTS_READ, async (req, res) => {
+    const list = await accountList(req.user.tenantId);
+    res.json(Perms.has(req.user, 'finance.manage') ? list : list.map(({ balance, ...a }) => a));
+});
 
 router.post('/accounts', MANAGE, async (req, res) => {
     const t = req.user.tenantId;
@@ -179,7 +184,9 @@ const METHODS = ['CASH', 'BANK', 'CARD', 'WALLET', 'CHEQUE']; // CHEQUE: paid / 
 // customers and vendors with balances, for the payment / cheque forms
 router.get('/parties', MANAGE, async (req, res) => {
     const type = ['CUSTOMER', 'VENDOR'].includes(String(req.query.type || '').toUpperCase()) ? String(req.query.type).toUpperCase() : undefined;
-    res.json(await listParties(req.user.tenantId, { type, q: str(req.query.q, 100) }));
+    // with their balances: customers are the udhaar ledger (khata.view), vendors their own permission (vendors.manage)
+    const list = await listParties(req.user.tenantId, { type, q: str(req.query.q, 100) });
+    res.json(list.filter(p => Perms.has(req.user, p.type === 'VENDOR' ? 'vendors.manage' : 'khata.view')));
 });
 
 router.get('/payments', MANAGE, async (req, res) => {

@@ -49,6 +49,9 @@ model User {
   active             Boolean   @default(true)
   tokenVersion       Int       @default(0) // bump = signed out everywhere
   mustChangePassword Boolean   @default(false)
+  photoUrl           String    @default("") // My Profile photo: a small data: URL
+  totpSecret         String    @default("") // two-step sign-in: base32 secret of the authenticator app
+  totpOn             Boolean   @default(false)
   failedLogins       Int       @default(0)
   lockedUntil        DateTime?
   lastLoginAt        DateTime?
@@ -199,6 +202,19 @@ model Size {
   @@index([tenantId])
 }
 
+// Variant flavours (Chocolate, Vanilla, Mango …), next to colours and sizes
+model Flavor {
+  id        String    @id @default(uuid())
+  tenantId  String
+  name      String
+  sortOrder Int       @default(0)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @default(now())
+  deletedAt DateTime?
+
+  @@index([tenantId])
+}
+
 // A sellable item. Type VARIANT is a parent that is not sold itself: each colour × size is its own Product row
 // with parentId set (own SKU, barcode, price and stock), so the POS, stock and reports treat every row the same.
 model Product {
@@ -214,6 +230,7 @@ model Product {
   parentId       String? // variant child → its VARIANT parent
   colorId        String?
   sizeId         String?
+  flavorId       String?
   variantLabel   String    @default("") // "Black / M"
   imageUrl       String    @default("") // https URL or a small data: URL
   active         Boolean   @default(true)
@@ -223,7 +240,9 @@ model Product {
   taxRate        Float     @default(0) // percent; 0 = use the POS default tax
   baseUnitId     String?
   altUnits       String    @default("[]") // JSON [{unitId, factor, price}] factor = how many of this unit in 1 base unit
-  reorderLevel   Float     @default(10)
+  reorderLevel   Float     @default(10) // old low-stock level (kept for older PCs); the alert uses stockAlert
+  stockAlert     Float? // low-stock alert quantity the user set for this product (null = not set: no alert)
+  stockAlertOn   Boolean   @default(true) // the alert switched on / off without losing the quantity
   expiryDate     DateTime?
   weighed        Boolean   @default(false) // POS asks for an amount (or weight) instead of adding 1
   createdAt      DateTime  @default(now())
@@ -477,6 +496,13 @@ model Sale {
   cashierId     String?
   cashierName   String       @default("")
   deviceId      String?
+  roundOff      BigInt       @default(0) // paisa added to the total by Round off (negative = rounded down)
+  revision      Int          @default(0) // how many times the bill was edited (SaleRevision keeps each earlier version)
+  editedAt      DateTime?
+  cancelledAt   DateTime? // a cancelled bill: deletedAt is set too, so every total leaves it out
+  cancelledBy   String       @default("")
+  cancelReason  String       @default("")
+  approvedBy    String       @default("") // the admin whose password allowed the last edit / the cancel
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @default(now())
   deletedAt     DateTime?
@@ -533,6 +559,27 @@ model SalePayment {
 
   @@index([tenantId, saleId])
   @@index([saleId])
+}
+
+// An edited bill: the bill as it was before each edit (JSON of the sale with its items and payments)
+model SaleRevision {
+  id         String    @id @default(uuid())
+  tenantId   String
+  saleId     String
+  revision   Int // 1 = the first edit (before = the original bill)
+  before     String // JSON
+  after      String    @default("") // JSON of the bill as saved by this edit
+  reason     String    @default("")
+  userId     String?
+  userName   String    @default("")
+  approvedBy String    @default("") // admin who approved it with their password ("" = the user could edit)
+  deviceId   String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @default(now())
+  deletedAt  DateTime?
+
+  @@index([tenantId, saleId])
+  @@index([tenantId, createdAt])
 }
 
 // A parked cart (Hold / View Held Sales)
@@ -1034,6 +1081,25 @@ model PaymentPromise {
 
 // A payment the shop must make to a vendor by a date (goods received on credit) — the phone app's vendor reminders.
 // It becomes PAID by itself when payments made after it cover it (oldest first) or the vendor is owed nothing.
+// Inactive customers: a follow-up with a customer who stopped coming (call, WhatsApp, visit, note)
+model FollowUp {
+  id        String    @id @default(uuid())
+  tenantId  String
+  partyId   String
+  kind      String    @default("NOTE") // CALL | WHATSAPP | SMS | VISIT | NOTE
+  note      String    @default("")
+  status    String    @default("OPEN") // OPEN | DONE
+  nextDate  DateTime? // when to contact again
+  date      DateTime  @default(now())
+  userId    String?
+  userName  String    @default("")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @default(now())
+  deletedAt DateTime?
+
+  @@index([tenantId, partyId])
+}
+
 model VendorDue {
   id          String    @id @default(uuid())
   tenantId    String
@@ -1100,6 +1166,26 @@ model DayClose {
 }
 
 // Server-only secrets of a client (SMS gateway key …). Never synced to desktop PCs.
+// Automatic cloud backup of one client's business data (server only): gzip, then AES-256-GCM
+model Backup {
+  id        String    @id @default(uuid())
+  tenantId  String
+  kind      String    @default("AUTO") // AUTO (daily) | MANUAL
+  status    String    @default("OK") // OK | FAILED
+  rows      Int       @default(0)
+  rawBytes  Int       @default(0) // JSON size before compression
+  bytes     Int       @default(0) // stored size
+  sha256    String    @default("") // of the JSON, to check a restore
+  data      Bytes?
+  error     String    @default("")
+  userName  String    @default("")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @default(now())
+  deletedAt DateTime?
+
+  @@index([tenantId, createdAt])
+}
+
 model Secret {
   id        String   @id // `${tenantId}:${key}`
   tenantId  String

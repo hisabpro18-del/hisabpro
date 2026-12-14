@@ -2,6 +2,9 @@
 // Layout and labels follow reference/REFERENCE.md "Customers" / "Vendors".
 const { html, raw, icon, api, ui, fmt, t } = HP;
 const has = k => Perms.has(HP.session, k);
+// customers' balances, opening balances and statements are the udhaar ledger ("Udhar ledger & customer balances");
+// vendors need "Vendor details" for the whole page
+const seesKhata = type => type === 'VENDOR' || has('khata.view');
 
 const GROUPS = [['RETAIL', 'Retail'], ['WHOLESALE', 'Wholesale'], ['VIP', 'VIP']];
 const TERMS = [['COD', 'Cash on Delivery'], ['DUE_ON_RECEIPT', 'Due on Receipt'], ['NET_15', 'Net 15'], ['NET_30', 'Net 30'], ['NET_45', 'Net 45'], ['NET_60', 'Net 60'], ['PREPAID', 'Prepaid']];
@@ -17,16 +20,16 @@ const CFG = {
         newTitle: 'New Customer', editTitle: 'Edit Customer', formSubtitle: 'Customer relationship & credit profile', balanceWord: 'Receivable',
         kpis: s => [
             { label: 'Total Customers', value: String(s.total), iconName: 'users', tone: 'accent' },
-            { label: 'Total Receivables', value: fmt.money(s.receivables), iconName: 'banknote', tone: 'bad', valueTone: 'bad' },
-            { label: 'Over-Limit Customers', value: String(s.overLimit), iconName: 'alert', tone: s.overLimit ? 'bad' : 'good', valueTone: s.overLimit ? 'bad' : 'good' },
+            ...(s.receivables === null ? [] : [{ label: 'Total Receivables', value: fmt.money(s.receivables), iconName: 'banknote', tone: 'bad', valueTone: 'bad' },
+                { label: 'Over-Limit Customers', value: String(s.overLimit), iconName: 'alert', tone: s.overLimit ? 'bad' : 'good', valueTone: s.overLimit ? 'bad' : 'good' }]),
         ],
         columns: [
             { label: 'Name', render: p => html`<div class="font-medium">${p.name}</div>${p.phone ? html`<div class="text-xs text-muted">${p.phone}</div>` : ''}` },
             { label: 'Group', render: p => ui.badge(label(GROUPS, p.group), p.group === 'VIP' ? 'accent' : p.group === 'WHOLESALE' ? 'warn' : 'gray', false) },
             { label: 'Phone', render: p => p.phone || html`<span class="text-muted">—</span>` },
             { label: 'City', render: p => p.city || html`<span class="text-muted">—</span>` },
-            { label: 'Balance', num: true, render: p => html`<span class="font-semibold ${p.balance > 0 ? 'text-warn' : p.balance < 0 ? 'text-good' : 'text-muted'}">${fmt.money(p.balance)}</span>${p.balance < 0 ? html`<div class="text-[11px] text-muted">advance</div>` : ''}` },
-            { label: 'Credit Limit', num: true, render: p => html`${p.creditLimit ? fmt.money(p.creditLimit) : html`<span class="text-muted">Unlimited</span>`}${p.overLimit ? html`<div class="mt-0.5">${ui.badge('Over limit', 'bad')}</div>` : ''}` },
+            { label: 'Balance', num: true, khata: true, render: p => html`<span class="font-semibold ${p.balance > 0 ? 'text-warn' : p.balance < 0 ? 'text-good' : 'text-muted'}">${fmt.money(p.balance)}</span>${p.balance < 0 ? html`<div class="text-[11px] text-muted">advance</div>` : ''}` },
+            { label: 'Credit Limit', num: true, render: p => html`${p.creditLimit ? fmt.money(p.creditLimit) : html`<span class="text-muted">Unlimited</span>`}${p.overLimit && seesKhata('CUSTOMER') ? html`<div class="mt-0.5">${ui.badge('Over limit', 'bad')}</div>` : ''}` },
         ],
         match: p => [p.name, p.phone, p.email, p.city],
     },
@@ -53,7 +56,7 @@ const CFG = {
 function partyPage(type) {
     const c = CFG[type];
     HP.page(c.path, {
-        title: c.title, perm: 'parties.manage',
+        title: c.title, perm: type === 'VENDOR' ? 'vendors.manage' : 'parties.manage',
         async render(el) {
             let list = [], q = '';
             const draw = () => {
@@ -64,8 +67,8 @@ function partyPage(type) {
                 if (!list.length) return ui.mount(el.querySelector('[data-list]'), html`<div class="card">${ui.empty({ iconName: c.emptyIcon, title: c.emptyTitle, text: c.emptyText, action: html`<div class="flex flex-wrap justify-center gap-2"><button class="btn btn-primary" data-new>${icon('plus')}${c.firstLabel}</button><button class="btn btn-outline" data-import>${icon('upload')}${t('Import from a spreadsheet')}</button></div>` })}</div>`);
                 ui.mount(el.querySelector('[data-list]'), ui.table({
                     rows, empty: `No ${c.one}s match "${q}".`,
-                    columns: [...c.columns, { label: 'Actions', render: p => html`<div class="flex items-center gap-1 whitespace-nowrap">
-                        <button class="btn btn-outline btn-sm" data-ledger="${p.id}">${icon('file')}Ledger</button>
+                    columns: [...c.columns.filter(col => !col.khata || seesKhata(type)), { label: 'Actions', render: p => html`<div class="flex items-center gap-1 whitespace-nowrap">
+                        ${seesKhata(type) ? html`<button class="btn btn-outline btn-sm" data-ledger="${p.id}">${icon('file')}Ledger</button>` : ''}
                         <button class="btn-icon !w-8 !h-8 border-0" data-edit="${p.id}" aria-label="Edit ${p.name}" title="Edit">${icon('edit')}</button>
                         <button class="btn-icon !w-8 !h-8 border-0 !text-rose-600" data-del="${p.id}" aria-label="Delete ${p.name}" title="Delete">${icon('trash')}</button></div>` }],
                 }));
@@ -89,7 +92,7 @@ function partyPage(type) {
             ui.on(el, 'click', '[data-ledger]', (e, b) => ledgerDrawer(b.dataset.ledger));
             ui.on(el, 'click', '[data-del]', async (e, b) => {
                 const p = list.find(x => x.id === b.dataset.del);
-                if (p.balance !== 0) return ui.toast(`${p.name} still has a balance of ${fmt.money(p.balance)}. Settle it to zero before deleting.`, 'error');
+                if (p.balance !== null && p.balance !== 0) return ui.toast(`${p.name} still has a balance of ${fmt.money(p.balance)}. Settle it to zero before deleting.`, 'error');
                 if (!(await ui.confirm({ title: `Delete "${p.name}"?`, message: 'They disappear from lists and pickers. Their khata history is kept.', ok: 'Delete', danger: true }))) return;
                 try { await api.del('/api/parties/' + p.id); ui.toast(`${p.name} deleted`); load(); } catch (err) { ui.fail(err); }
             });
@@ -115,7 +118,7 @@ async function partyDrawer(type, id, onDone) {
             ui.field({ label: 'Email', name: 'email', type: 'email', value: p.email || '', half: true }),
             ui.field({ label: 'Customer Group', name: 'group', type: 'select', value: p.group, options: GROUPS }))}
         ${ui.section('FINANCIAL & RISK',
-            ui.field({ label: 'Opening Receivable', name: 'openingBalance', money: true, value: p.openingBalance, placeholder: '0.00', help: id ? 'Changing it replaces the opening entry in the ledger.' : 'Sets the initial receivable balance for this customer.' }),
+            seesKhata('CUSTOMER') && ui.field({ label: 'Opening Receivable', name: 'openingBalance', money: true, value: p.openingBalance, placeholder: '0.00', help: id ? 'Changing it replaces the opening entry in the ledger.' : 'Sets the initial receivable balance for this customer.' }),
             ui.field({ label: 'Credit Limit', name: 'creditLimit', money: true, value: p.creditLimit, placeholder: '0', help: 'Set to 0 for unlimited credit' }),
             ui.field({ label: 'Tax ID / NTN', name: 'taxId', value: p.taxId || '' }),
             ui.field({ label: 'Cashier Notes', name: 'notes', type: 'textarea', value: p.notes || '', placeholder: 'Instructions for cashiers (e.g. VIP handling, delivery prefs)' }))}
@@ -139,6 +142,7 @@ async function partyDrawer(type, id, onDone) {
     ui.formDrawer({
         title: id ? c.editTitle : c.newTitle, subtitle: c.formSubtitle, body,
         async onSubmit(v, d) {
+            if (!seesKhata(type)) delete v.openingBalance;
             if (id) await api.put('/api/parties/' + id, v); else await api.post('/api/parties', { ...v, type });
             d.close(); ui.toast(id ? `${v.name} saved` : `${v.name} added`); onDone();
         },

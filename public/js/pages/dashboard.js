@@ -48,6 +48,7 @@ function healthText(h) {
         case 'vendors': return h.ok ? 'No overdue vendor payments' : `${h.count} vendor payment(s) overdue (over 30 days)`;
         case 'receivables': return h.ok ? 'No pending receivables' : `${fmt.money(h.amount)} pending from ${h.count} customer(s)`;
         case 'restock': return h.ok ? 'Stock levels are healthy' : `${h.count} products need restocking`;
+        case 'backup': return h.ok ? `Cloud backup OK (${fmt.dateTime(h.at)})` : h.off ? 'Automatic cloud backup is off' : h.at ? `Last cloud backup failed (${fmt.dateTime(h.at)})` : 'No cloud backup in the last 2 days';
         case 'expiry': return h.ok ? `No products expiring in the next ${h.days} days` : `${h.count} product(s) expired or expiring within ${h.days} days`;
         default: return '';
     }
@@ -58,6 +59,9 @@ const hideKey = () => 'hp.dash.hidden.' + ((HP.session.tenant && HP.session.tena
 const isHidden = () => { try { return localStorage.getItem(hideKey()) === '1'; } catch { return false; } };
 const setHidden = v => { try { v ? localStorage.setItem(hideKey(), '1') : localStorage.removeItem(hideKey()); } catch { } };
 const shopName = () => (HP.session.tenant && HP.session.tenant.name) || '';
+// Profit and Gross Profit on the dashboard: off in Settings → POS (Show Profit on the Dashboard), and never for users
+// without "View cost price & profit" (the server leaves the figures out then too)
+const profitShown = () => { const p = HP.session.settings && HP.session.settings.pos; return (!p || p.showProfitOnDashboard !== false) && Perms.has(HP.session, 'cost.view'); };
 const actionCenter = () => html`<div class="card mt-6 p-4">
         <div class="flex items-center justify-between px-1"><div class="eyebrow text-[12px]">ACTION CENTER</div><div class="text-xs text-muted">Core ledger actions</div></div>
         <div class="mt-3 flex flex-wrap gap-3">${ACTIONS.map(([l, href, ic, tone]) => html`<a href="${href}" data-link class="inline-flex items-center gap-3 rounded-full border border-line bg-surface py-1.5 ps-1.5 pe-5 text-sm font-medium hover:bg-surface-2">
@@ -74,7 +78,7 @@ function hiddenView() {
       </div>
       <div class="card flex flex-wrap items-center gap-4 p-6"><div class="flex h-12 w-12 items-center justify-center rounded-full bg-surface-2 text-muted">${icon('lock', 'w-6 h-6')}</div>
         <div class="min-w-0 flex-1"><div class="font-semibold">${t('Dashboard details are hidden')}</div><div class="text-sm text-muted">${t('Sales, profit, expenses and balances are private. Enter the admin password to show them.')}</div></div></div>
-      <div class="mt-6 grid gap-6 sm:grid-cols-2 xl:grid-cols-4">${['Sales & Revenue', 'Net Profit', 'Purchases', 'Expenses', 'Receivable', 'Payable', 'Gross Profit', 'Cash & Bank'].map(l => kpi({ label: l, value: dots, valueCls: 'text-faint tracking-widest', iconName: 'lock', tone: 'gray' }))}</div>
+      <div class="mt-6 grid gap-6 sm:grid-cols-2 xl:grid-cols-4">${['Sales & Revenue', 'Net Profit', 'Purchases', 'Expenses', 'Receivable', 'Payable', 'Gross Profit', 'Cash & Bank'].filter(l => (profitShown() || !/Profit/.test(l)) && (l !== 'Receivable' || Perms.has(HP.session, 'khata.view')) && (l !== 'Payable' || Perms.has(HP.session, 'vendors.manage'))).map(l => kpi({ label: l, value: dots, valueCls: 'text-faint tracking-widest', iconName: 'lock', tone: 'gray' }))}</div>
       ${actionCenter()}`;
 }
 
@@ -88,24 +92,24 @@ function unlockDialog(onDone) {
 }
 
 function view(d, range) {
-    const p = d.period, dl = d.deltas;
+    const p = d.period, dl = d.deltas, profit = d.showProfit !== false && p.netProfit !== undefined;
     return html`
       <div class="mb-6 flex flex-wrap items-start justify-between gap-4 border-b border-line pb-6">
         <div><div class="eyebrow tracking-[0.12em]">${fmt.longDate(new Date())}</div><h1 class="mt-2 text-3xl font-bold tracking-tight">${t(greeting())}, ${shopName()}</h1></div>
         <div class="flex flex-wrap items-center gap-2"><button class="btn btn-outline" data-hide title="${t('Hide sales, profit and balances on this computer')}">${icon('eyeOff')}${t('Hide Details')}</button>${ui.rangeButton(range)}</div>
       </div>
-      <div class="grid gap-6 md:grid-cols-2">
+      <div class="grid gap-6 ${profit ? 'md:grid-cols-2' : ''}">
         ${kpi({ hero: true, heroCls: 'border-indigo-100 bg-linear-to-br from-indigo-50 to-surface dark:border-indigo-900 dark:from-indigo-950/50', label: 'Sales & Revenue', value: fmt.money(p.netSales), valueCls: 'text-accent', iconName: 'trending', tone: 'accent', sub: `${p.salesCount} sales · ${fmt.money(p.volume)} volume${p.returnsTotal ? ` · ${fmt.money(p.returnsTotal)} returned` : ''}`, delta: dl.netSales })}
-        ${kpi({ hero: true, heroCls: 'border-emerald-100 bg-linear-to-br from-emerald-50 to-surface dark:border-emerald-900 dark:from-emerald-950/40', label: 'Net Profit', value: fmt.money(p.netProfit), valueCls: signTone(p.netProfit), iconName: 'dollar', tone: 'good', sub: 'Net profit after expenses for selected period', delta: dl.netProfit })}
+        ${profit ? kpi({ hero: true, heroCls: 'border-emerald-100 bg-linear-to-br from-emerald-50 to-surface dark:border-emerald-900 dark:from-emerald-950/40', label: 'Net Profit', value: fmt.money(p.netProfit), valueCls: signTone(p.netProfit), iconName: 'dollar', tone: 'good', sub: 'Net profit after expenses for selected period', delta: dl.netProfit }) : ''}
       </div>
       <div class="mt-6 grid gap-6 sm:grid-cols-2 xl:grid-cols-4">
         ${kpi({ label: 'Purchases', value: fmt.money(p.purchases), iconName: 'package', tone: 'gray', delta: dl.purchases })}
         ${kpi({ label: 'Expenses', value: fmt.money(p.expenses), valueCls: 'text-bad', iconName: 'receipt', tone: 'bad', delta: dl.expenses, inverse: true })}
-        ${kpi({ label: 'Receivable', value: fmt.money(d.live.receivable), valueCls: 'text-warn', iconName: 'banknote', tone: 'warn', isLive: true })}
-        ${kpi({ label: 'Payable', value: fmt.money(d.live.payable), valueCls: 'text-bad', iconName: 'receipt', tone: 'bad', isLive: true })}
+        ${d.live.receivable === null || d.live.receivable === undefined ? '' : kpi({ label: 'Receivable', value: fmt.money(d.live.receivable), valueCls: 'text-warn', iconName: 'banknote', tone: 'warn', isLive: true })}
+        ${d.live.payable === null || d.live.payable === undefined ? '' : kpi({ label: 'Payable', value: fmt.money(d.live.payable), valueCls: 'text-bad', iconName: 'receipt', tone: 'bad', isLive: true })}
       </div>
-      <div class="mt-6 grid gap-6 sm:grid-cols-2 xl:grid-cols-4">
-        ${kpi({ label: 'Gross Profit', value: fmt.money(p.grossProfit), valueCls: signTone(p.grossProfit), iconName: 'dollar', tone: 'good', delta: dl.grossProfit })}
+      <div class="mt-6 grid gap-6 sm:grid-cols-2 ${profit ? 'xl:grid-cols-4' : ''}">
+        ${profit ? kpi({ label: 'Gross Profit', value: fmt.money(p.grossProfit), valueCls: signTone(p.grossProfit), iconName: 'dollar', tone: 'good', delta: dl.grossProfit }) : ''}
         ${kpi({ label: 'Total Revenue', value: fmt.money(p.revenue), valueCls: signTone(p.revenue), iconName: 'trending', tone: 'good', delta: dl.revenue })}
         ${kpi({ label: 'Cash & Bank', value: fmt.money(d.live.cashBank), valueCls: signTone(d.live.cashBank), iconName: 'wallet', tone: 'good', isLive: true })}
       </div>
@@ -113,7 +117,7 @@ function view(d, range) {
       ${actionCenter()}
 
       <div class="mt-6 grid gap-6 lg:grid-cols-3">
-        <div class="card p-6 lg:col-span-2"><div class="font-semibold">Revenue & Profit Trend</div><div class="mt-0.5 text-xs text-muted">Daily revenue and net profit for the selected period</div>
+        <div class="card p-6 lg:col-span-2"><div class="font-semibold">${t(profit ? 'Revenue & Profit Trend' : 'Revenue Trend')}</div><div class="mt-0.5 text-xs text-muted">${t(profit ? 'Daily revenue and net profit for the selected period' : 'Daily revenue for the selected period')}</div>
           <div class="relative mt-4 h-[250px]"><canvas data-trend aria-label="Revenue and net profit per day"></canvas></div></div>
         <div class="card p-6"><div class="font-semibold">Sales by Category</div><div class="mt-0.5 text-xs text-muted">Category mix for the selected period</div>
           ${d.categories.length ? html`<div class="mt-4 flex h-[250px] items-center gap-5"><div class="relative h-[170px] w-[170px] shrink-0"><canvas data-cats aria-label="Sales by category"></canvas></div>
@@ -128,15 +132,15 @@ function view(d, range) {
             <div class="min-w-0 flex-1"><div class="text-sm font-medium">${t(c.title)}</div><div class="truncate text-xs text-muted">${c.party} · ${c.kind}</div></div>
             <div class="whitespace-nowrap text-sm font-semibold ${c.amount >= 0 ? 'text-good' : 'text-bad'}">${c.amount >= 0 ? '+' : '−'}${fmt.money(Math.abs(c.amount))}</div></div>`)
             : html`<div class="py-8 text-center text-sm text-muted">No money has moved yet.</div>`}</div></div>
-        <div class="card p-6"><div class="font-semibold">${t('Low Stock Alert')}</div>
+        <div class="card p-6"><div class="flex items-center justify-between gap-2"><div class="font-semibold">${t('Low Stock Alert')}</div>${d.lowStockCount ? html`<span class="rounded-full bg-bad-soft px-2 py-0.5 text-xs font-semibold text-bad">${d.lowStockCount}</span>` : ''}<a href="/stock-price/low-stock" data-link class="ms-auto inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">${t('View All')}${icon('chevronRight', 'w-3.5 h-3.5')}</a></div>
           <div class="mt-3 divide-y divide-line-soft">${d.lowStock.length ? d.lowStock.map(x => html`<div class="flex items-center gap-3 py-3">
             <div class="min-w-0 flex-1"><div class="truncate text-sm font-medium" title="${x.name}">${x.name}</div><div class="text-xs text-muted">${x.status}</div></div>
             <span class="rounded-full bg-bad-soft px-2 py-0.5 text-xs font-semibold text-bad">${fmt.qty(x.stock)}</span>
             <a href="/purchases" data-link class="btn btn-primary btn-sm">${icon('rotate', 'w-3.5 h-3.5')}Reorder</a></div>`)
-            : html`<div class="py-8 text-center text-sm text-muted">Every product is above its reorder level.</div>`}</div>
-          ${d.lowStockCount > d.lowStock.length ? html`<a href="/reminders" data-link class="mt-2 block text-xs text-muted hover:text-ink">+ ${d.lowStockCount - d.lowStock.length} more in Reminders</a>` : ''}</div>
+            : html`<div class="py-8 text-center text-sm text-muted">${t('No product is at or below its low stock alert.')}</div>`}</div>
+          ${d.lowStockCount > d.lowStock.length ? html`<a href="/stock-price/low-stock" data-link class="mt-2 block text-xs text-muted hover:text-ink">+ ${d.lowStockCount - d.lowStock.length} ${t('more')} — ${t('View All')}</a>` : ''}</div>
         <div class="card p-6"><div class="font-semibold">Action Items & Health</div>
-          <div class="mt-3 divide-y divide-line-soft">${d.health.map(h => html`<div class="flex items-center gap-3 py-3 text-sm">${icon(h.ok ? 'checkCircle' : 'alert', `w-4 h-4 shrink-0 ${h.ok ? 'text-good' : 'text-warn'}`)}<span>${healthText(h)}</span></div>`)}</div></div>
+          <div class="mt-3 divide-y divide-line-soft" data-health>${d.health.map(h => html`<div class="flex items-center gap-3 py-3 text-sm">${icon(h.ok ? 'checkCircle' : 'alert', `w-4 h-4 shrink-0 ${h.ok ? 'text-good' : 'text-warn'}`)}<span>${healthText(h)}</span></div>`)}</div></div>
       </div>`;
 }
 
@@ -158,7 +162,7 @@ HP.page('/dashboard', {
                     data: { labels, datasets: [
                         { label: 'Revenue', data: d.trend.map(x => x.revenue), borderColor: '#6366f1', borderWidth: 2, tension: 0.4, pointRadius: dot, pointHoverRadius: 4, fill: true,
                             backgroundColor: c => { const a = c.chart.chartArea; if (!a) return rgba('#6366f1', 0.06); const g = c.chart.ctx.createLinearGradient(0, a.top, 0, a.bottom); g.addColorStop(0, rgba('#6366f1', 0.14)); g.addColorStop(1, rgba('#6366f1', 0)); return g; } },
-                        { label: 'Net profit', data: d.trend.map(x => x.netProfit), borderColor: '#10b981', borderWidth: 2, tension: 0.4, pointRadius: dot, pointHoverRadius: 4, fill: false },
+                        ...(d.showProfit !== false && d.trend.length && d.trend[0].netProfit !== undefined ? [{ label: 'Net profit', data: d.trend.map(x => x.netProfit), borderColor: '#10b981', borderWidth: 2, tension: 0.4, pointRadius: dot, pointHoverRadius: 4, fill: false }] : []),
                     ] },
                     options: {
                         responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
@@ -190,6 +194,7 @@ HP.page('/dashboard', {
             ui.mount(el, view(data, range));
             drawCharts(data);
             gettingStarted(el);
+            backupHealth(el);
         }
         ui.on(el, 'click', '[data-range]', (e, btn) => {
             e.stopPropagation();
@@ -204,6 +209,24 @@ HP.page('/dashboard', {
         return kill;
     },
 });
+
+// Cloud backup in Action Items & Health (Settings managers only): OK when one was made in the last 2 days and nothing
+// failed after it. Quietly left out when the status cannot be read (e.g. on a PC, or an older server).
+async function backupHealth(el) {
+    if (!Perms.has(HP.session, 'settings.manage')) return;
+    let s;
+    try { s = await HP.api.get('/api/backups/status'); } catch { return; }
+    const box = el.querySelector('[data-health]');
+    if (!s || !box) return;
+    const okAt = s.lastOkAt ? new Date(s.lastOkAt) : null, failAt = s.lastFailedAt ? new Date(s.lastFailedAt) : null;
+    const failed = failAt && (!okAt || failAt > okAt), fresh = okAt && Date.now() - okAt < 2 * 86400000;
+    const h = { id: 'backup', ok: !!(s.auto !== false && fresh && !failed), off: s.auto === false, at: failed ? failAt : okAt };
+    const row = document.createElement('a');
+    row.href = '/administration/backups'; row.dataset.link = '';
+    row.className = 'flex items-center gap-3 py-3 text-sm hover:text-ink';
+    row.innerHTML = String(html`${icon(h.ok ? 'checkCircle' : 'alert', `w-4 h-4 shrink-0 ${h.ok ? 'text-good' : h.off ? 'text-warn' : 'text-bad'}`)}<span>${t(healthText(h))}</span>`);
+    box.appendChild(row);
+}
 
 // "Getting started" card for a new shop: the steps from /api/onboarding, until done or hidden
 async function gettingStarted(el) {

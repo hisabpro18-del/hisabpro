@@ -1,5 +1,7 @@
 // Parties: customers and vendors (one table, type), their opening balances, live khata balances and statements.
-// The POS (sales.create) may search and quick-add CUSTOMERS; everything else needs parties.manage.
+// Customers need parties.manage (the POS, sales.create, may search and quick-add them); vendors need vendors.manage
+// ("Vendor details"). Balances, opening balances, over-limit flags and statements of customers are the udhaar ledger:
+// only with khata.view.
 const express = require('express');
 const { prisma, withTx, ci } = require('../db');
 const { HttpError, str, need, oneOf, isEmail } = require('../lib/http');
@@ -17,14 +19,27 @@ router.use(authenticate);
 const TYPES = ['CUSTOMER', 'VENDOR'];
 const GROUPS = ['RETAIL', 'WHOLESALE', 'VIP'];
 const TERMS = ['COD', 'DUE_ON_RECEIPT', 'NET_15', 'NET_30', 'NET_45', 'NET_60', 'PREPAID'];
-const MANAGE = can('parties.manage');
+// the permission each kind of party needs: to manage it, and (customers) to see it from the POS
+const KEY = { CUSTOMER: 'parties.manage', VENDOR: 'vendors.manage' };
+const may = (req, type, pos = false) => Perms.has(req.user, KEY[type]) || (pos && type === 'CUSTOMER' && Perms.has(req.user, 'sales.create'));
+const deny = () => new HttpError(403, 'You do not have permission for this. Ask the shop owner or HisabPro to change your access.');
+const MANAGE = can('parties.manage', 'vendors.manage'); // the route checks the party's type itself (typed())
+const typed = (req, type) => { if (!may(req, type)) throw deny(); };
+// a customer's balance belongs to the udhaar ledger: hidden (null) for users without khata.view
+const seesBalance = (req, type) => type === 'VENDOR' || Perms.has(req.user, 'khata.view');
+function hideBalance(req, p) {
+    if (!p || seesBalance(req, p.type)) return p;
+    const o = { ...p, balance: null, overLimit: false };
+    if ('openingBalance' in o) o.openingBalance = null;
+    return o;
+}
 const rs = p => 'Rs ' + (Number(p || 0) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const label = type => (type === 'VENDOR' ? 'Vendor' : 'Customer');
 
 // customers can be read / added from the POS too
 const typeOf = v => (String(v || '').toUpperCase() === 'VENDOR' ? 'VENDOR' : String(v || '').toUpperCase() === 'CUSTOMER' ? 'CUSTOMER' : '');
-const READ = (req, res, next) => (typeOf(req.query.type) === 'CUSTOMER' ? can('sales.create', 'parties.manage') : MANAGE)(req, res, next);
-const CREATE = (req, res, next) => ((typeOf(req.body && req.body.type) || 'CUSTOMER') === 'CUSTOMER' ? can('sales.create', 'parties.manage') : MANAGE)(req, res, next);
+const READ = (req, res, next) => (typeOf(req.query.type) === 'CUSTOMER' ? can('sales.create', 'parties.manage') : typeOf(req.query.type) === 'VENDOR' ? can('vendors.manage') : can('parties.manage', 'vendors.manage'))(req, res, next);
+const CREATE = (req, res, next) => ((typeOf(req.body && req.body.type) || 'CUSTOMER') === 'CUSTOMER' ? can('sales.create', 'parties.manage') : can('vendors.manage'))(req, res, next);
 
 function view(p, balance = 0) {
     const creditLimit = N(p.creditLimit);
@@ -101,6 +116,9 @@ const openingIn = (v, label) => paisa(v, label, { allowNegative: true });
 router.post('/import', MANAGE, async (req, res) => {
     const t = req.user.tenantId;
     const type = typeOf(req.query.type) || 'CUSTOMER';
+    typed(req, type);
+    // old balances become opening khata entries: the udhaar ledger
+    if (type === 'CUSTOMER' && !Perms.has(req.user, 'khata.view') && (req.body?.rows || []).some(r => r && r.balance !== undefined && r.balance !== null && String(r.balance).trim() !== '' && Number(r.balance) !== 0)) throw new HttpError(403, 'Importing old balances needs "Udhar ledger & customer balances". Leave the balance column empty or ask the shop owner.');
     const rows = Array.isArray(req.body?.rows) ? req.body.rows.slice(0, 5000) : [];
     if (!rows.length) throw new HttpError(400, 'The file has no rows.');
     const skipExisting = req.body.skipExisting === true;
@@ -147,16 +165,18 @@ router.post('/import', MANAGE, async (req, res) => {
 router.get('/', READ, async (req, res) => {
     const type = typeOf(req.query.type) || undefined;
     const q = str(req.query.q, 100);
-    res.json(await listParties(req.user.tenantId, { type, q, take: q ? 200 : 5000 }));
+    const list = await listParties(req.user.tenantId, { type, q, take: q ? 200 : 5000 });
+    res.json(list.filter(p => may(req, p.type, true)).map(p => hideBalance(req, p)));
 });
 
 // KPI figures of the Customers / Vendors screens
 router.get('/stats', MANAGE, async (req, res) => {
     const t = req.user.tenantId;
     const type = typeOf(req.query.type) || 'CUSTOMER';
+    typed(req, type);
     const list = await listParties(t, { type });
     const outstanding = list.reduce((s, p) => s + Math.max(p.balance, 0), 0);
-    if (type === 'CUSTOMER') return res.json({ total: list.length, receivables: outstanding, overLimit: list.filter(p => p.overLimit).length });
+    if (type === 'CUSTOMER') return res.json(seesBalance(req, type) ? { total: list.length, receivables: outstanding, overLimit: list.filter(p => p.overLimit).length } : { total: list.length, receivables: null, overLimit: null });
     const loc = await settings.get(t, 'localization');
     const month = dates.range('month', { tz: loc.timezone });
     res.json({ total: list.length, payables: outstanding, recentInwards: list.filter(p => new Date(p.createdAt) >= month.from).length });
@@ -164,19 +184,19 @@ router.get('/stats', MANAGE, async (req, res) => {
 
 router.get('/:id', async (req, res, next) => {
     const p = await findParty(req.user.tenantId, req.params.id);
-    const allowed = p.type === 'CUSTOMER' ? ['sales.create', 'parties.manage'] : ['parties.manage'];
-    if (!allowed.some(k => Perms.has(req.user, k))) return next(new HttpError(403, 'You do not have permission for this. Ask the shop owner or HisabPro to change your access.'));
+    if (!may(req, p.type, true)) return next(deny());
     const balance = await ledger.balance(req.user.tenantId, p.id, p.type === 'VENDOR');
-    res.json({ ...view(p, balance), openingBalance: await openingOf(req.user.tenantId, p) });
+    res.json(hideBalance(req, { ...view(p, balance), openingBalance: await openingOf(req.user.tenantId, p) }));
 });
 
 router.post('/', CREATE, async (req, res) => {
     const t = req.user.tenantId;
     const b = req.body || {};
     const type = typeOf(b.type) || 'CUSTOMER';
-    const full = Perms.has(req.user, 'parties.manage'); // a cashier's quick-add cannot set balances or limits
+    const full = Perms.has(req.user, KEY[type]); // a cashier's quick-add cannot set balances or limits
     const data = readParty(b, type, full);
-    const opening = full ? openingIn(b.openingBalance, type === 'VENDOR' ? 'Opening payable' : 'Opening receivable') : 0;
+    // an opening balance is an udhaar-ledger entry (customers)
+    const opening = full && seesBalance(req, type) ? openingIn(b.openingBalance, type === 'VENDOR' ? 'Opening payable' : 'Opening receivable') : 0;
     await assertNameFree(t, type, data.name);
     const party = await withTx(t, async tx => {
         const p = await tx.party.create({ data: { ...data, tenantId: t, type } });
@@ -184,18 +204,19 @@ router.post('/', CREATE, async (req, res) => {
         return p;
     });
     await audit(req, { action: 'parties.create', summary: `${label(type)} "${party.name}" added${opening ? ` with opening ${opening < 0 ? 'advance' : type === 'VENDOR' ? 'payable' : 'receivable'} ${rs(Math.abs(opening))}` : ''}` });
-    res.json(view(party, opening));
+    res.json(hideBalance(req, view(party, opening)));
 });
 
 router.put('/:id', MANAGE, async (req, res) => {
     const t = req.user.tenantId;
     const cur = await findParty(t, req.params.id);
+    typed(req, cur.type);
     const b = { ...view(cur), ...(req.body || {}) };
     const data = readParty(b, cur.type, true);
     if (cur.type === 'VENDOR') delete data.creditLimit;
     await assertNameFree(t, cur.type, data.name, cur.id);
     const before = await openingOf(t, cur);
-    const opening = req.body && req.body.openingBalance !== undefined ? openingIn(req.body.openingBalance, 'Opening balance') : before;
+    const opening = req.body && req.body.openingBalance !== undefined && req.body.openingBalance !== null && seesBalance(req, cur.type) ? openingIn(req.body.openingBalance, 'Opening balance') : before;
     await withTx(t, async tx => {
         await tx.party.update({ where: { id: cur.id }, data });
         if (opening !== before) {
@@ -207,12 +228,13 @@ router.put('/:id', MANAGE, async (req, res) => {
     const changes = ['name', 'phone', 'email', 'group', 'creditLimit', 'paymentTerms'].filter(k => data[k] !== undefined && String(cur[k]) !== String(data[k]));
     await audit(req, { action: 'parties.update', summary: `${label(cur.type)} "${cur.name}" changed${changes.length ? ': ' + changes.join(', ') : ''}${opening !== before ? `; opening balance ${rs(before)} → ${rs(opening)}` : ''}` });
     const balance = await ledger.balance(t, cur.id, cur.type === 'VENDOR');
-    res.json(view(await findParty(t, cur.id), balance));
+    res.json(hideBalance(req, view(await findParty(t, cur.id), balance)));
 });
 
 router.delete('/:id', MANAGE, async (req, res) => {
     const t = req.user.tenantId;
     const cur = await findParty(t, req.params.id);
+    typed(req, cur.type);
     // checked under the client's lock, so a sale or payment saved at the same moment cannot slip past the zero check
     await withTx(t, async tx => {
         const balance = await ledger.balance(t, cur.id, cur.type === 'VENDOR', tx);
@@ -230,6 +252,8 @@ router.delete('/:id', MANAGE, async (req, res) => {
 router.get('/:id/ledger', MANAGE, async (req, res) => {
     const t = req.user.tenantId;
     const p = await findParty(t, req.params.id);
+    typed(req, p.type);
+    if (!seesBalance(req, p.type)) throw new HttpError(403, 'A customer\'s khata needs "Udhar ledger & customer balances". Ask the shop owner.');
     const entries = await ledger.statement(t, p);
     // how each payment was made (cash / bank / wallet / cheque) and which entries have photos (phone app)
     const refIds = [...new Set(entries.map(e => e.refId).filter(Boolean))];

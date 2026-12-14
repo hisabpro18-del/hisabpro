@@ -20,8 +20,10 @@ const { namesMaps, parseUnits } = require('./inventory');
 const router = express.Router();
 router.use(authenticate);
 
-const VIEW = can('inventory.add', 'inventory.edit', 'reports.view');
-const EDIT = can('inventory.add', 'inventory.edit');
+// Godown Management is its own permission (godowns.manage): off for cashiers and other users until the admin ticks it
+const VIEW = can('godowns.manage');
+const EDIT = can('godowns.manage');
+const Perms = require('../../public/js/shared/permissions');
 const KINDS = ['GODOWN', 'ADDA'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHOP = 'SHOP'; // the shop counter, as sent by the app (stored as no location)
@@ -103,13 +105,16 @@ router.get('/at', VIEW, async (req, res) => {
     const loc = at === 'ALL' || at === SHOP ? null : locs.find(l => l.id === at);
     if (at !== 'ALL' && at !== SHOP && !loc) throw new HttpError(400, 'That godown / adda was not found.');
     const key = at === SHOP ? '' : at;
+    const cost = Perms.has(req.user, 'cost.view');
     res.json({
         at, location: loc ? locView(loc) : null,
         products: products.map(p => {
             const by = places[p.id] || {};
             const total = Calc.q3(Object.values(by).reduce((a, q) => a + q, 0));
             return {
-                id: p.id, name: p.name, sku: p.sku, barcode: p.barcode, active: p.active, cost: N(p.cost), retailPrice: N(p.retailPrice), reorderLevel: p.reorderLevel,
+                id: p.id, name: p.name, sku: p.sku, barcode: p.barcode, active: p.active, ...(cost ? { cost: N(p.cost) } : {}), retailPrice: N(p.retailPrice),
+                // the low-stock alert in force (0 = none: not set or switched off; no automatic quantity)
+                reorderLevel: reports.alertLevel(p), stockAlert: p.stockAlert, stockAlertOn: p.stockAlertOn !== false,
                 category: p.categoryId && maps.cats[p.categoryId] ? maps.cats[p.categoryId].name : '',
                 baseUnitId: p.baseUnitId, baseUnit: p.baseUnitId && maps.units[p.baseUnitId] ? maps.units[p.baseUnitId].shortCode : '',
                 altUnits: parseUnits(p.altUnits).map(u => ({ ...u, name: maps.units[u.unitId] ? maps.units[u.unitId].shortCode : '?' })),
@@ -404,6 +409,7 @@ router.post('/quick-add', EDIT, async (req, res) => {
         const same = (await prisma.product.findMany({ where: { tenantId: t, deletedAt: null, name: ci(name), type: { notIn: ['VARIANT', 'SERVICE'] } } })).find(p => p.name.trim().toLowerCase() === name.trim().toLowerCase());
         if (same) product = same;
         else {
+            if (!Perms.has(req.user, 'inventory.add')) throw new HttpError(403, 'Adding a new product needs the "Add products" permission. Pick a product from the list.');
             const sku = str(pb.sku, 60), barcode = str(pb.barcode, 60);
             for (const [field, val, label] of [['sku', sku, 'SKU'], ['barcode', barcode, 'Barcode']]) {
                 if (!val) continue;
