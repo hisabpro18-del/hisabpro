@@ -30,13 +30,15 @@
         };
     }
 
-    // sale: as returned by /api/pos/sales (money in paisa); opts: { estimate, draft, copyLabel, paper: 'A4' | 'THERMAL'
+    // sale: as returned by /api/pos/sales (money in paisa); opts: { estimate, draft, copyLabel, paper: 'A4' | 'A5' | 'THERMAL'
+    // (A5 = half an A4 sheet, upright: the A4 layout on the smaller page, for bills too long for a slip)
     // (else the shop's Receipt & POS → paper) }
     function receipt(sale, opts = {}) {
         const st = S();
         const r = { ...(st.receipt || {}) }, c = st.company || {}, n = st.numbering || {};
         const m = v => HP.fmt.money(v, { noSym: true });
-        const a4 = opts.paper ? opts.paper === 'A4' : shopA4(r);
+        const a4 = opts.paper ? opts.paper === 'A4' || opts.paper === 'A5' : shopA4(r);
+        if (opts.paper) r.width = opts.paper === 'A5' ? 'A5' : opts.paper === 'A4' && r.width === 'A5' ? 'A4' : r.width; // Print A5 / Print A4 for this bill
         const width = a4 ? 'a4' : r.width === '58' ? 'w58' : 'w80';
         const items = sale.items || [];
         const totalQty = items.reduce((s, i) => s + Number(i.qty || 0), 0);
@@ -187,6 +189,7 @@
     const thermalSize = r => Math.min(14, Math.max(12, Number(r.textSize) || 12));
     const thermalStyle = r => `font-size:${thermalSize(r)}px;font-weight:${r.boldText === true ? 700 : 400}`;
     const shopA4 = r => r.paper === 'A4' || r.paper === 'STANDARD';
+    const shopPaper = r => (shopA4(r) ? (r.width === 'A5' ? 'A5' : 'A4') : 'THERMAL');
 
     // ── Thermal bill layout "Columns" ──
     // Every product the same way, so a customer can read each one: its name on a line of its own in thin letters (never cut,
@@ -292,8 +295,8 @@
         const copies = Math.max(1, Math.min(3, Number((S().receipt || {}).copies) || 1));
         const labels = ['Customer copy', 'Merchant copy', 'Logistics copy'];
         const parts = [];
-        // opts.paper: Print A4 / Print Thermal chosen for this bill; on the shop's other paper the printer is asked for
-        const other = opts.paper && (opts.paper === 'A4') !== shopA4(S().receipt || {});
+        // opts.paper: Print A4 / A5 / Thermal chosen for this bill; on a paper other than the shop's own the printer is asked for
+        const other = opts.paper && opts.paper !== shopPaper(S().receipt || {});
         for (let i = 0; i < (opts.estimate ? 1 : copies); i++) parts.push(html`<div style="${i ? 'page-break-before:always;' : ''}" ${other && !i ? HP.raw('data-pick-printer') : ''}>${receipt(sale, { ...opts, copyLabel: copies > 1 ? labels[i] : '' })}</div>`);
         HP.ui.print(html`${parts}`);
     }
@@ -339,14 +342,15 @@
     // draft: POS → Preview Bill before the sale is saved: the bill as it will print, marked "Bill preview (not saved)",
     // with Back to bill (correct it) and, when onFinal is given, Final Print (saves and prints)
     function preview(sale, { title, onNew, estimate, phone, draft, onFinal } = {}) {
-        // Print Thermal / Print A4 for this bill whatever the shop's usual paper; a long bill (more than 8 items) suggests A4
-        const n = (sale.items || []).length, many = n > 8;
+        // Print Thermal / A5 / A4 for this bill whatever the shop's usual paper. A long bill suggests a page: A5 (half an A4
+        // sheet, upright) up to about 22 lines, A4 above that.
+        const n = (sale.items || []).length, many = n > 8, pageFor = n > 22 ? 'A4' : 'A5';
         const footer = draft
             ? html`<button class="btn btn-outline me-auto" data-close>${HP.icon('chevronLeft')}${HP.t('Back to bill')}</button>${onFinal ? html`<button class="btn btn-primary" data-final>${HP.icon('printer')}${HP.t('Final Print')}</button>` : ''}`
-            : html`${!estimate && HP.khata ? html`<button class="btn btn-outline" data-wa>${HP.icon('arrowRight')}WhatsApp</button>` : ''}${HP.native ? html`<button class="btn btn-outline me-auto" data-pic title="Share the bill as a picture">${HP.icon('image')}Picture</button>` : ''}<button class="btn btn-outline" data-print="THERMAL">${HP.icon('printer')}${HP.t('Print Thermal')}</button><button class="btn ${many ? 'btn-accent' : 'btn-outline'}" data-print="A4" title="${many ? HP.t('More than 8 items: A4 suggested') : ''}">${HP.icon('printer')}${HP.t('Print A4')}</button>${onNew ? html`<button class="btn btn-primary" data-new>New Sale</button>` : html`<button class="btn btn-primary" data-close>Close</button>`}`;
+            : html`${!estimate && HP.khata ? html`<button class="btn btn-outline" data-wa>${HP.icon('arrowRight')}WhatsApp</button>` : ''}${HP.native ? html`<button class="btn btn-outline me-auto" data-pic title="Share the bill as a picture">${HP.icon('image')}Picture</button>` : ''}<button class="btn btn-outline" data-print="THERMAL">${HP.icon('printer')}${HP.t('Print Thermal')}</button><button class="btn ${many && pageFor === 'A5' ? 'btn-accent' : 'btn-outline'}" data-print="A5" title="${HP.t('Half an A4 sheet, upright')}">${HP.icon('printer')}${HP.t('Print A5')}</button><button class="btn ${many && pageFor === 'A4' ? 'btn-accent' : 'btn-outline'}" data-print="A4">${HP.icon('printer')}${HP.t('Print A4')}</button>${onNew ? html`<button class="btn btn-primary" data-new>New Sale</button>` : html`<button class="btn btn-primary" data-close>Close</button>`}`;
         const m = HP.ui.modal({
-            title: title || (draft ? HP.t('Bill preview') : sale.number), width: 560,
-            body: html`${many && !draft ? html`<div class="mb-2 flex items-center gap-1.5 text-xs text-muted">${HP.icon('info', 'w-3.5 h-3.5')}${n} ${HP.t('items: Print A4 is easier to read')}</div>` : ''}<div class="rounded-xl bg-slate-200 p-4 dark:bg-slate-800"><div class="mx-auto bg-white p-3 shadow" style="width:fit-content">${receipt(sale, { estimate, draft })}</div></div>`,
+            title: title || (draft ? HP.t('Bill preview') : sale.number), width: 660, // Thermal / A5 / A4 in one row
+            body: html`${many && !draft ? html`<div class="mb-2 flex items-center gap-1.5 text-xs text-muted">${HP.icon('info', 'w-3.5 h-3.5')}${n} ${HP.t(pageFor === 'A5' ? 'items: Print A5 is easier to read' : 'items: Print A4 is easier to read')}</div>` : ''}<div class="rounded-xl bg-slate-200 p-4 dark:bg-slate-800"><div class="mx-auto bg-white p-3 shadow" style="width:fit-content">${receipt(sale, { estimate, draft })}</div></div>`,
             footer,
             onClose: draft ? undefined : onNew,
         });

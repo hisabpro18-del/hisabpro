@@ -2883,4 +2883,7 @@ window.HP_UR = {
   "Some figures need permissions you do not have, so the totals are not shown.": "کچھ اعداد کے لیے آپ کے پاس اجازت نہیں، اس لیے کل رقم نہیں دکھائی گئی۔",
   "You do not have permission to see customer balances (udhaar). Ask the shop owner.": "آپ کو گاہکوں کا ادھار بیلنس دیکھنے کی اجازت نہیں۔ دکان کے مالک سے کہیں۔",
   "You do not have permission to see vendor details and balances. Ask the shop owner.": "آپ کو سپلائرز کی تفصیل اور بیلنس دیکھنے کی اجازت نہیں۔ دکان کے مالک سے کہیں۔",
+  "Print A5": "A5 پرنٹ",
+  "Half an A4 sheet, upright": "آدھا A4 صفحہ، سیدھا",
+  "items: Print A5 is easier to read": "اشیاء: A5 پرنٹ پڑھنے میں آسان ہے",
 };

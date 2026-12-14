@@ -31,6 +31,12 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
     const tk = (await call('POST', '/api/auth/login', { email: h.email, password: 'Owner@12345' })).data.token;
     const ok = (r, label) => { assert.ok(r.status === 200, `${label}: ${r.status} ${JSON.stringify(r.data)}\n${log.slice(-2000)}`); return r.data; };
 
+    await t.test('Users page on the PC: the list and the approvals log load (the PC count is cloud-only)', async () => {
+        const d = ok(await call('GET', '/api/settings/users', null, tk), 'users');
+        assert.ok(d.users.some(u => u.self));
+        ok(await call('GET', '/api/settings/users/approvals', null, tk), 'approvals');
+    });
+
     const units = ok(await call('GET', '/api/inventory/master/units', null, tk), 'units');
     const ctn = units.find(u => u.shortCode === 'Ctn'), pcs = units.find(u => u.shortCode === 'Pcs');
     const product = ok(await call('POST', '/api/inventory/products', { name: 'Tea 1kg', retailPrice: 150000, wholesalePrice: 140000, cost: 120000, baseUnitId: ctn.id, altUnits: [{ unitId: pcs.id, factor: 12 }], openingStock: 5 }, tk), 'product').id;

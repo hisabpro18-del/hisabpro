@@ -376,6 +376,8 @@
             root.insertAdjacentHTML('afterbegin', `<style>@page { margin: 2mm 4mm; } .receipt.w58, .receipt.w80 { font-size: ${size}px;${rc.boldText === true ? ' font-weight: 700;' : ''} }</style>`);
             if (rc.darkText === true && rc.boldText !== true) root.querySelectorAll('.receipt.w58, .receipt.w80').forEach(x => x.classList.add('dark')); // Thin but darker
         }
+        // an A5 bill (half an A4 sheet, upright): the page is A5, so the printer dialog starts on A5 paper
+        if (root.querySelector('.receipt.a4.pg-a5')) root.insertAdjacentHTML('afterbegin', '<style>@page { size: A5 portrait; margin: 6mm; }</style>');
         // let barcodes / images render before printing
         // (not a bill printed on the other paper by choice — Print A4 / Print Thermal: the dialog opens so its printer can be picked)
         const silent = window.hpDesktop && HP.session && HP.session.settings && HP.session.settings.receipt && HP.session.settings.receipt.autoPrint && !root.querySelector('[data-pick-printer]');

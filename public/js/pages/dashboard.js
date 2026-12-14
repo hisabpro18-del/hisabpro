@@ -215,6 +215,7 @@ HP.page('/dashboard', {
 async function backupHealth(el) {
     if (!Perms.has(HP.session, 'settings.manage')) return;
     let s;
+    if (HP.isDesktop) return; // cloud backups are made and listed on the cloud server, not on a PC
     try { s = await HP.api.get('/api/backups/status'); } catch { return; }
     const box = el.querySelector('[data-health]');
     if (!s || !box) return;

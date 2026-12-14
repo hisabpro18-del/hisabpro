@@ -6,7 +6,8 @@ const Plans = require('../public/js/shared/plans');
 
 const COUNT = {
     users: (tenantId, db = prisma) => db.user.count({ where: { tenantId, active: true, deletedAt: null } }),
-    devices: (tenantId, db = prisma) => db.device.count({ where: { tenantId, revokedAt: null } }),
+    // the list of desktop PCs lives on the cloud only: a PC itself cannot count them (null = not known here)
+    devices: (tenantId, db = prisma) => (db.device ? db.device.count({ where: { tenantId, revokedAt: null } }) : Promise.resolve(null)),
     products: (tenantId, db = prisma) => db.product.count({ where: { tenantId, deletedAt: null, type: { not: 'VARIANT' } } }),
 };
 const NOUN = { users: 'users', devices: 'desktop PCs', products: 'products' };

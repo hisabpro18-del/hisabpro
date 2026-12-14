@@ -123,3 +123,14 @@ test('A4 Modern: the QR is the WhatsApp chat when the shop has a WhatsApp number
     HP.session.settings.company.whatsapp = '0315-7912962';
     assert.doesNotMatch(String(HP.receipt.receipt(sale(), { paper: 'A4' })), /data-qr=/);
 });
+
+test('Print A5: the A4 layout on half an A4 sheet (pg-a5), whatever the shop paper; Print A4 stays A4', () => {
+    for (const layout of ['MODERN', 'CLASSIC']) {
+        setShop({ paper: 'THERMAL', a4Layout: layout });
+        const a5 = String(HP.receipt.receipt(sale(), { paper: 'A5' }));
+        assert.match(a5, /class="receipt a4 [a-z]+ pg-a5/, layout);
+        setShop({ paper: 'STANDARD', width: 'A5', a4Layout: layout });
+        assert.doesNotMatch(String(HP.receipt.receipt(sale(), { paper: 'A4' })), /pg-a5/, layout); // Print A4 from an A5 shop
+        assert.match(String(HP.receipt.receipt(sale())), /pg-a5/, layout); // the shop's own A5 paper
+    }
+});
