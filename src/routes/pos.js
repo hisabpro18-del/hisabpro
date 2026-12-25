@@ -343,15 +343,15 @@ router.post('/sales', SELL, async (req, res) => {
 // One place changes a bill: where it was made. Two places changing the same bill (a PC offline and the web, or two clocks
 // that disagree) would each give back its stock and money. A PC's bill on that PC; a web bill on the web; on the web, a
 // PC's bill only once that PC is revoked or removed. Returns are new rows, so they stay possible anywhere.
-async function lockedElsewhere(t, s) {
+async function lockedElsewhere(t, s, verb = 'Edit or cancel') {
     if (config.isDesktop) {
         if ((s.deviceId || null) === (state.deviceId() || null)) return null;
-        return s.deviceId ? 'This bill was made on another PC. Edit or cancel it on that PC.' : 'This bill was made on HisabPro online (the web). Edit or cancel it there.';
+        return s.deviceId ? `This bill was made on another PC. ${verb} it on that PC.` : `This bill was made on HisabPro online (the web). ${verb} it there.`;
     }
     if (!s.deviceId) return null;
     const dev = await prisma.device.findFirst({ where: { id: s.deviceId, tenantId: t } });
     if (!dev || dev.revokedAt) return null;
-    return `This bill was made on PC '${dev.name}' (${dev.code}). Edit or cancel it on that PC.`;
+    return `This bill was made on PC '${dev.name}' (${dev.code}). ${verb} it on that PC.`;
 }
 // a bill on a day already closed (Day Close) stays as it is: changing it would change the closed day's cash and sales
 async function closedDayOf(t, s, db = prisma) {
@@ -486,6 +486,61 @@ router.post('/sales/:id/cancel', can('sales.create', 'sales.cancel'), async (req
     } finally { ok.release(); }
 });
 
+// ── delete a bill: the shop owner only, for a dummy / test bill ──
+// Everything the bill did is undone as on Cancel, and so is every return made on it; the bill then shows nowhere (not on
+// the Cancelled list either: status DELETED, cancelledAt cleared so older PC versions leave it off theirs too). The activity
+// log keeps a line. Unlike Cancel it works on a closed day (that Day Close keeps the figures it counted) and on a bill with
+// returns. A live bill is deleted only where it was made, like an edit (two places undoing it would leave rows behind);
+// a cancelled one anywhere (its stock and money were already given back).
+const isOwner = u => !!u && u.role === 'OWNER';
+async function deleteBlock(t, s) {
+    if (s.status === 'DELETED') return { status: 404, message: 'Sale not found.' };
+    if (s.status === 'CANCELLED') return null;
+    const where = await lockedElsewhere(t, s, 'Delete');
+    return where ? { status: 409, message: where, code: 'OTHER_PLACE' } : null;
+}
+router.post('/sales/:id/delete', SELL, async (req, res) => {
+    const t = req.user.tenantId;
+    if (!isOwner(req.user)) throw new HttpError(403, 'Only the shop owner can delete a bill.');
+    const reason = str((req.body || {}).reason, 300) || 'Dummy / test bill';
+    const id = String(req.params.id || '');
+    const out = await withTx(t, async tx => {
+        const s = await tx.sale.findFirst({ where: { tenantId: t, id, OR: [{ deletedAt: null }, { status: 'CANCELLED' }] } });
+        if (!s) throw new HttpError(404, 'Sale not found.');
+        const block = await deleteBlock(t, s);
+        if (block) throw new HttpError(block.status, block.message, block.code ? { code: block.code } : undefined);
+        const now = new Date();
+        // its returns first: the stock they put back, the khata credit or cash refund, and the credit notes themselves
+        const rets = await tx.saleReturn.findMany({ where: { tenantId: t, saleId: s.id, deletedAt: null }, select: { id: true, number: true } });
+        let money = 0;
+        for (const r of rets) {
+            const ref = { tenantId: t, refId: r.id, deletedAt: null };
+            money += (await tx.accountTxn.findMany({ where: ref, select: { amount: true } })).reduce((a, x) => a + N(x.amount), 0);
+            await tx.stockMovement.updateMany({ where: { ...ref, type: 'SALE_RETURN' }, data: { deletedAt: now } });
+            await tx.ledgerEntry.updateMany({ where: ref, data: { deletedAt: now } });
+            await tx.accountTxn.updateMany({ where: ref, data: { deletedAt: now } });
+            await tx.saleReturnItem.updateMany({ where: { tenantId: t, returnId: r.id, deletedAt: null }, data: { deletedAt: now } });
+            await tx.saleReturn.update({ where: { id: r.id }, data: { deletedAt: now } });
+        }
+        // the bill: what Cancel gives back (nothing is left of a cancelled one), then its lines, payments and edit history
+        money += await undoBill(tx, t, s, now);
+        const own = { tenantId: t, saleId: s.id, deletedAt: null };
+        await tx.saleItem.updateMany({ where: own, data: { deletedAt: now } });
+        await tx.salePayment.updateMany({ where: own, data: { deletedAt: now } });
+        await tx.saleRevision.updateMany({ where: own, data: { deletedAt: now } });
+        await tx.sale.update({ where: { id: s.id }, data: { deletedAt: now, status: 'DELETED', cancelledAt: null } });
+        return { s, rets, money };
+    });
+    const { s, rets, money } = out;
+    const was = s.status === 'CANCELLED' ? ' (it was cancelled)' : '';
+    await audit(req, {
+        action: 'sale.delete',
+        summary: `Bill ${s.number} deleted${was}: ${s.customerName}, ${rsText(N(s.total))}${rets.length ? `, with its return(s) ${rets.map(r => r.number).join(', ')}` : ''}${money ? `; ${rsText(money)} taken out of the account(s)` : ''} — ${reason}`,
+        details: { saleId: s.id, number: s.number, total: N(s.total), wasCancelled: s.status === 'CANCELLED', returns: rets.map(r => r.number), moneyBack: money, reason },
+    });
+    res.json({ ok: true, id: s.id, number: s.number, returns: rets.map(r => r.number), moneyBack: money });
+});
+
 // an edited bill's history: each earlier version and the one its edit saved
 router.get('/sales/:id/revisions', VIEW, async (req, res) => {
     const t = req.user.tenantId;
@@ -570,7 +625,9 @@ router.get('/sales/:id', VIEW, async (req, res) => {
     const returns = await prisma.saleReturn.findMany({ where: { tenantId: t, saleId: s.id, deletedAt: null }, orderBy: { date: 'asc' } });
     // changeBlock: why it cannot be edited or cancelled here (cancelled, a return, made on another PC / the web, a closed day)
     const block = await blockReason(t, s);
-    res.json({ ...(await withBalance(t, saleView(s, req.user), req.user)), returns: returns.map(r => ({ id: r.id, number: r.number, date: r.date, total: N(r.total) })), changeBlock: block ? block.message : null });
+    // the owner's Delete: why it cannot be deleted here (made on another PC / the web), and the closed day it would change
+    const del = isOwner(req.user) ? { canDelete: true, deleteBlock: ((await deleteBlock(t, s)) || {}).message || null, closedDay: s.status === 'CANCELLED' ? null : await closedDayOf(t, s) } : {};
+    res.json({ ...(await withBalance(t, saleView(s, req.user), req.user)), returns: returns.map(r => ({ id: r.id, number: r.number, date: r.date, total: N(r.total) })), changeBlock: block ? block.message : null, ...del });
 });
 
 // ── held carts ──

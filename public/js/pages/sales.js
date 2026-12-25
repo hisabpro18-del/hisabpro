@@ -35,6 +35,7 @@ async function cancelBill(s, onDone) {
         const i = m.el.querySelector('[name=reason]'), reason = i.value.trim();
         if (!reason) { i.focus(); return ui.toast(t('Write the reason.'), 'error'); }
         const ok = m.el.querySelector('[data-ok]');
+        if (ok.disabled) return; // Enter pressed again while it is being sent
         ok.disabled = true;
         try {
             const r = await HP.approve.run(ticket => api.post(`/api/pos/sales/${s.id}/cancel`, { reason, ...(ticket ? { approval: ticket } : {}) }), 'SALE_CANCEL', { refId: s.id, ref: s.number, reason });
@@ -45,6 +46,43 @@ async function cancelBill(s, onDone) {
         finally { ok.disabled = false; }
     };
     m.el.querySelector('[data-cf]').addEventListener('submit', go);
+    m.el.querySelector('[data-ok]').addEventListener('click', go);
+}
+// Delete bill (the shop owner only): for a dummy / test bill. Like Cancel, and its returns go too; it then shows nowhere,
+// not even on the Cancelled list. The server checks it again (owner, and a live bill only where it was made).
+const isOwner = () => !!HP.session && HP.session.role === 'OWNER';
+async function deleteBill(row, onDone) {
+    let s;
+    try { s = await openSale(row.id); } catch (e) { return ui.fail(e); }
+    if (s.deleteBlock) return ui.toast(`${s.number}: ${t(s.deleteBlock)}`, 'error');
+    const cancelled = s.status === 'CANCELLED';
+    const rets = s.returns || [];
+    const note = (cls, text) => html`<div class="mb-3 rounded-xl px-3 py-2 text-sm ${cls}">${text}</div>`;
+    const m = ui.modal({
+        title: `${t('Delete bill')} ${s.number}`, subtitle: `${s.customerName} · ${fmt.money(s.total)} · ${fmt.dateTime(s.date)}`, width: 500,
+        body: html`${note('bg-rose-50 text-rose-900 dark:bg-rose-500/10 dark:text-rose-200', cancelled
+                ? t('This cancelled bill is removed from the Cancelled list too. Use this only for a dummy / test bill. It cannot be undone.')
+                : t('The bill is removed completely: the stock goes back, and its khata entries and the money taken on it are removed. It will not show anywhere, not even on the Cancelled list. Use this only for a dummy / test bill. It cannot be undone.'))}
+          ${rets.length ? note('bg-amber-50 text-amber-900 dark:bg-amber-500/10 dark:text-amber-200', html`${t('Its returns are deleted too')}: <b>${rets.map(r => r.number).join(', ')}</b>`) : ''}
+          ${s.closedDay ? note('bg-amber-50 text-amber-900 dark:bg-amber-500/10 dark:text-amber-200', t('This bill\'s day is already closed (Day Close). The Day Close keeps the figures it counted.')) : ''}
+          <form data-df><label class="label">${t('Reason')}</label><input class="input" name="reason" maxlength="300" autocomplete="off" autofocus placeholder="${t('e.g. dummy / test bill')}"></form>`,
+        footer: html`<button class="btn btn-outline" data-close>${t('Back')}</button><button class="btn btn-danger" data-ok>${icon('trash')}${t('Delete permanently')}</button>`,
+    });
+    const go = async e => {
+        if (e) e.preventDefault();
+        const ok = m.el.querySelector('[data-ok]');
+        if (ok.disabled) return; // Enter pressed again while it is being sent
+        ok.disabled = true;
+        try {
+            const reason = m.el.querySelector('[name=reason]').value.trim();
+            const r = await api.post(`/api/pos/sales/${s.id}/delete`, { reason });
+            m.close();
+            ui.toast(`${s.number} ${t('deleted')}${r.moneyBack ? ` · ${fmt.money(r.moneyBack)} ${t('taken out of the cash / bank')}` : ''}`);
+            if (onDone) onDone();
+        } catch (x) { ui.fail(x); }
+        finally { ok.disabled = false; }
+    };
+    m.el.querySelector('[data-df]').addEventListener('submit', go);
     m.el.querySelector('[data-ok]').addEventListener('click', go);
 }
 // who cancelled a bill, when and why
@@ -78,6 +116,8 @@ function openBill(s, reload) {
     if (changeable(s) && canSell() && !s.changeBlock) extra.push(html`<button class="btn btn-outline" data-x-edit>${icon('edit')}${t('Edit bill')}</button>`, html`<button class="btn btn-outline !text-rose-600" data-x-cancel>${icon('x')}${t('Cancel bill')}</button>`);
     // made on another PC / on the web, or its day is closed: say where it can be changed instead of offering the buttons
     else if (changeable(s) && canSell() && s.changeBlock) extra.push(html`<span class="flex items-center gap-1.5 text-xs text-muted">${icon('lock', 'w-3.5 h-3.5')}${t(s.changeBlock)}</span>`);
+    // the owner's Delete (dummy / test bills), also for a cancelled bill or one with a return
+    if (s.canDelete && !s.deleteBlock) extra.push(html`<button class="btn btn-outline !text-rose-600" data-x-delete>${icon('trash')}${t('Delete bill')}</button>`);
     if (!extra.length) return;
     const box = document.createElement('div');
     box.className = 'flex w-full flex-wrap gap-2 border-b border-line pb-3';
@@ -88,6 +128,7 @@ function openBill(s, reload) {
         if (!b) return;
         if (b.hasAttribute('data-x-edit')) { m.close(); editBill(s); }
         else if (b.hasAttribute('data-x-cancel')) { m.close(); cancelBill(s, reload); }
+        else if (b.hasAttribute('data-x-delete')) { m.close(); deleteBill(s, reload); }
         else if (b.hasAttribute('data-x-hist')) historyDialog(s);
         else if (b.hasAttribute('data-x-info')) cancelInfo(s);
     });
@@ -196,6 +237,7 @@ HP.page('/sales', {
                 { label: 'View Payment History', iconName: 'wallet', onClick: () => openSale(id).then(paymentsDialog).catch(ui.fail) },
                 { label: 'View Purchased Products', iconName: 'package', onClick: () => openSale(id).then(itemsDialog).catch(ui.fail) },
                 row.status !== 'CANCELLED' && (has('sales.delete') || canSell()) && { label: `${t('Sales Return')}${lockNote('sales.delete')}`, iconName: 'rotate', onClick: () => HP.router.navigate('/sales-return?invoice=' + encodeURIComponent(row.number || '')) },
+                isOwner() && { label: 'Delete Bill', iconName: 'trash', danger: true, onClick: () => deleteBill(row, load) },
             ]);
         });
         await load();

@@ -171,7 +171,8 @@ router.get('/best-sellers', can('reports.view'), async (req, res) => {
 // The admin (sales.view) sees every user; anyone else only their own figures. Refunds are the returns a user gave.
 const USER_SALES = can('sales.create', 'sales.view', 'reports.view');
 const allUsers = req => Perms.has(req.user, 'sales.view');
-const isCancelled = { OR: [{ status: 'CANCELLED' }, { NOT: { cancelledAt: null } }] };
+// a deleted bill (the owner's Delete, status DELETED) is on no list, the Cancelled one included
+const isCancelled = { status: { not: 'DELETED' }, OR: [{ status: 'CANCELLED' }, { NOT: { cancelledAt: null } }] };
 
 function filters(req, r) {
     const deviceId = str(req.query.deviceId, 60);

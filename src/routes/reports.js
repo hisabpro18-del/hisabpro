@@ -267,7 +267,8 @@ router.get('/tax', VIEW, async (req, res) => {
         prisma.saleItem.groupBy({ by: ['taxRate'], where: { tenantId: t, deletedAt: null, sale: { is: { deletedAt: null, date: within(r) } } }, _sum: { total: true, tax: true }, _count: { _all: true } }),
         prisma.purchase.aggregate({ where: { tenantId: t, deletedAt: null, date: within(r) }, _sum: { tax: true } }),
         prisma.purchaseReturn.findMany({ where: { tenantId: t, deletedAt: null, date: within(r) }, select: { purchaseId: true, total: true } }),
-        prisma.sale.findMany({ where: { tenantId: t, NOT: { deletedAt: null }, OR: [{ date: within(r) }, { deletedAt: within(r) }] }, orderBy: { deletedAt: 'desc' }, take: 1000 }),
+        // a bill the owner deleted (a dummy / test bill: status DELETED) is not a voided bill; the activity log keeps it
+        prisma.sale.findMany({ where: { tenantId: t, NOT: { deletedAt: null }, status: { not: 'DELETED' }, OR: [{ date: within(r) }, { deletedAt: within(r) }] }, orderBy: { deletedAt: 'desc' }, take: 1000 }),
         prisma.purchase.findMany({ where: { tenantId: t, NOT: { deletedAt: null }, OR: [{ date: within(r) }, { deletedAt: within(r) }] }, orderBy: { deletedAt: 'desc' }, take: 1000 }),
         prisma.saleReturn.findMany({ where: { tenantId: t, deletedAt: null, date: within(r) }, orderBy: { date: 'desc' }, take: 1000 }),
     ]);
