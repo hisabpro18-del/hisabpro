@@ -36,9 +36,9 @@ app version, sign out.
 
 It needs internet. Offline selling stays with the Windows app at the counter.
 
-> **Status (2026-11-23): prepared, not built yet.** Everything below is in the repository. The remaining steps are in
-> [§3 Build](#3-build-the-apk) and [§4 Release](#4-release-an-apk): install the build tools, create the signing key,
-> build, and test on a real phone with a real printer.
+> **Status (2026-12-29): built, not published.** The signing key exists and release APKs up to 1.0.3 have been built.
+> `mobile/release.json` is still empty. On a new Mac see [HANDBOOK §0](HANDBOOK.md#0-moving-to-a-new-mac); do **not** create
+> a new signing key.
 
 ---
 

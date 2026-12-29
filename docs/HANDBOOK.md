@@ -9,12 +9,15 @@ use the table of contents.
 > [§2.3](#23-accounts-and-who-owns-them)) and keep them in a password manager. Never commit a secret; `.env` and `render.env` are
 > git-ignored for that reason.
 
-_Last updated: 2026-11-25 · Windows app 1.0.3 · Android app 1.0.3 · 224 automated tests passing_
+_Last updated: 2026-12-29 · Windows app 1.0.13 · Android app 1.0.3 (built, not published) · 348 automated tests passing_
+
+**Setting up a new computer? Start with [§0](#0-moving-to-a-new-mac).**
 
 ---
 
 ## Contents
 
+0. [Moving to a new Mac](#0-moving-to-a-new-mac)
 1. [What HisabPro is](#1-what-hisabpro-is)
 2. [Links, servers, accounts and secrets](#2-links-servers-accounts-and-secrets)
 3. [Architecture](#3-architecture)
@@ -38,6 +41,60 @@ _Last updated: 2026-11-25 · Windows app 1.0.3 · Android app 1.0.3 · 224 autom
 
 ---
 
+## 0. Moving to a new Mac
+
+Cloning from GitHub is **not enough**: passwords, the Android signing key and the shop import tools are deliberately kept
+out of the (public) repository. They travel in a private **transfer folder** (AirDrop, USB drive), never through GitHub,
+chat or e-mail.
+
+### 0.1 What travels
+
+| Item | Place on the Mac | Why it matters |
+|---|---|---|
+| The project, with `.git` | `~/Documents/POS` | Includes uncommitted work |
+| `.env` | project root | Local development settings |
+| `render.env` | project root | **Production** database URLs and super admin login |
+| `mobile/android/keystore.properties` | project | Passwords of the Android signing key |
+| `reference/khatapos/` | project | Reference screenshots (a real shop's data) |
+| `hisabpro-keys/` | `~/hisabpro-keys` | **Android release key. If lost, every phone must uninstall and reinstall** |
+| `hisabpro-migrations/` | `~/hisabpro-migrations` | BizRocket import tools, shop backups, what was removed (real customer data) |
+| Claude Code notes | `~/.claude/projects/<project path>/memory/` | What the AI assistant remembers about this project |
+
+Not copied, because the new Mac rebuilds or downloads them: `node_modules/`, `mobile/node_modules/`, `dist-desktop/`,
+Android build folders, Java, the Android SDK, Docker images.
+
+`setup-new-mac.sh` in the transfer folder puts everything in place and rebuilds.
+
+### 0.2 Sign in again on the new Mac (nothing of this is copied)
+
+| What | How |
+|---|---|
+| GitHub | `gh auth login` as an account that can write to `hisabpro18-del/hisabpro` (today the collaborator `mwaqas3562`), then `gh auth setup-git` |
+| Git name and e-mail | `git config --global user.name "…"` and `user.email "…"` |
+| Render, Supabase, Vercel | Browser, with the HisabPro company account ([§2.3](#23-accounts-and-who-owns-them)) |
+| Claude Code | Install and sign in; open the `POS` folder |
+
+### 0.3 Tools
+
+| Tool | Needed for |
+|---|---|
+| Node 22+ (24 used so far) | Everything |
+| Docker Desktop | Local database and tests |
+| Git and GitHub CLI `gh` | Code and releases |
+| Java 21 (Temurin) and the Android SDK (platform 36, build-tools 36.0.0), or Android Studio | Only for building the APK ([docs/ANDROID.md](ANDROID.md)) |
+
+### 0.4 Check that the move worked
+
+1. `npm run db:local && npm run db:deploy && npm test` — all tests pass.
+2. `npm run dev` → http://localhost:3001 opens.
+3. `git fetch` and `gh auth status` work; `git status` shows only what was uncommitted before.
+4. `ls ~/hisabpro-keys` shows `hisabpro-release.jks`.
+
+`HP_BACKUP_KEY` exists **only in Render's environment**, not on any Mac. Copy it into a password manager
+([§2.4](#24-where-every-secret-lives)).
+
+---
+
 ## 1. What HisabPro is
 
 HisabPro is a **multi-tenant point-of-sale and shop-management system** for Pakistani **wholesale + retail karyana /
@@ -49,7 +106,7 @@ The screen-by-screen specification copied from it is [reference/REFERENCE.md](..
 
 ### 1.1 Three ways to use it
 
-| | Web app | Windows desktop app | Android app (prepared, not built yet) |
+| | Web app | Windows desktop app | Android app (owner only) |
 |---|---|---|---|
 | Who | Super admin, shop owners, managers, cashiers | The shop's counter PC | Shop owner's phone (owner only) |
 | Where it runs | Browser → `https://hisabpro-1-jutf.onrender.com` | Installed `.exe`; the same app runs **inside the PC** with a local SQLite database | APK; the owner's ledger app: Payment, Receipt, Reports, All Accounts, Stock, Vendor Reports, Reminders (no POS) |
@@ -62,12 +119,15 @@ The Android app has its own guide: [docs/ANDROID.md](ANDROID.md).
 
 | Role | Can do |
 |---|---|
-| **Super admin** (HisabPro staff, one account) | Creates clients (shops), **creates and edits every user** of every shop (role + permission matrix), sets plan and access period, switches a shop off, revokes desktop PCs, "Open workspace" (works inside a shop as its owner for 2 hours), sees everyone's activity log, watches database storage |
+| **Super admin** (HisabPro staff, one account) | Creates clients (shops), can create and edit every user of every shop (role + permission matrix), sets plan and access period, switches a shop off, revokes desktop PCs, "Open workspace" (works inside a shop as its owner for 2 hours), sees everyone's activity log, watches database storage |
 | **Owner** | Everything inside their shop |
-| **Manager** | Everything except Settings (by default; adjustable per user) |
-| **Cashier** | POS only by default (`sales.create`); adjustable per user |
+| **Manager** | Everything except Settings and User management (by default; adjustable per user) |
+| **Cashier** | New sales and their own bills only by default (`sales.create`); adjustable per user |
 
-Owners **cannot** add staff — only the super admin creates users (an explicit business decision).
+Since 1.0.11 (requirements v4) owners manage their own staff in **Administration → Users** (as can a user given
+*User management*); the super admin still can. The rules are in `src/services/staff-users.js` (nobody changes their own
+access; a shop always keeps one active owner; a non-owner cannot touch a stronger user). Users are changed on the web only;
+PCs receive them.
 
 ### 1.3 Modules (what a shop gets)
 
@@ -86,7 +146,11 @@ Owners **cannot** add staff — only the super admin creates users (an explicit 
 - **Reports** — dashboard, reports (all tabs), profit & loss, product performance, reminders.
 - **HRM & Payroll** — employees (with documents), attendance & shifts, leave, payroll & advances, recruitment, appraisals,
   disciplinary, asset assignment.
-- **Administration** — users (read-only for owners), settings, database backups (JSON download / merge import).
+- **Administration** — users, My Profile (photo, password, sign-in history, two-step sign-in), settings, database
+  backups (JSON download / merge import, nightly encrypted cloud backup).
+- **Godowns** — several godowns and transport addas, stock in / out / move slips, reports.
+- **Control** — admin password approvals at the counter (edit, cancel, discount above the limit, refund), bill edit /
+  cancel with history; the owner can delete a dummy or test bill.
 - **Full Urdu interface** (1,900+ strings, right-to-left, bundled Noto Naskh font), night mode, theme palette, Ctrl+K
   quick search, getting-started checklist.
 
@@ -104,12 +168,12 @@ User-facing guide for shops: [docs/USER-GUIDE.md](USER-GUIDE.md).
 | **Source code** | https://github.com/hisabpro18-del/hisabpro | **Public.** Branch `main` = production |
 | **Windows app releases** | https://github.com/hisabpro18-del/hisabpro/releases | Installed PCs update from here. Share the latest release link with new shops |
 | Latest installer | https://github.com/hisabpro18-del/hisabpro/releases/latest | `HisabPro-Setup-<version>.exe` (Windows releases are tagged `v…`; Android APKs will be tagged `android-v…`) |
-| **Render** (app hosting) | https://dashboard.render.com → project **hisabpro-sg** → web service (address `hisabpro-1-jutf.onrender.com`) | Web service, region **Singapore**, Starter, auto-deploys `main`. The first service (`hisabpro-2r1x`, created by hand) ran in **Oregon (US)**: every database query crossed the Pacific and screens took 4–15 s. Moved 2026-11-25; delete the old service once every phone and PC runs 1.0.3 |
+| **Render** (app hosting) | https://dashboard.render.com → project **hisabpro-sg** → web service (address `hisabpro-1-jutf.onrender.com`) | Web service, region **Singapore**, Starter, auto-deploys `main`. The first service (`hisabpro-2r1x`, created by hand) ran in **Oregon (US)**: every database query crossed the Pacific and screens took 4–15 s. Moved 2026-11-25. **The old service was still running on 2026-12-29**: delete it once every phone and PC has moved (1.0.3 or newer). Until then it also deploys `main` against the same database |
 | **Supabase** (database) | https://supabase.com/dashboard/project/wprrcbvrxeuvfptgwvkp | Postgres, region **Singapore (ap-southeast-1)**, **free plan (500 MB)** |
 | Supabase (old, unused) | project `rnrdogvpzoowvykttqfq` (Tokyo) | Created first, never used for production. Safe to delete |
 | **Vercel** (DNS only) | https://vercel.com → team **hisabpro** | Only for the future custom domain's DNS. Vercel does **not** host the app |
 | Reference app | https://khatapos.com | The UI/UX reference. Screenshots are kept **locally only** in `reference/khatapos/` (git-ignored: they contain a real shop's data) |
-| Sister project | `~/Documents/digital-invoice` (owner's Mac) | Same stack and hosting pattern; HisabPro copied its structure and super-admin model |
+| Sister project | `digital-invoice` (separate project, not part of the HisabPro transfer) | Same stack and hosting pattern; HisabPro copied its structure and super-admin model |
 
 ### 2.2 Servers at a glance
 
@@ -125,7 +189,7 @@ User-facing guide for shops: [docs/USER-GUIDE.md](USER-GUIDE.md).
                    ▼
    ┌──────────────────────────────────────────────────────────────────┐
    │ Supabase Postgres (Singapore, free plan 500 MB)                  │
-   │  51 tables · sync triggers → ChangeLog · append-only AuditLog    │
+   │  sync triggers → ChangeLog · append-only AuditLog                │
    └──────────────────────────────────────────────────────────────────┘
 
    GitHub hisabpro18-del/hisabpro ── push to main ──► Render auto-deploy
@@ -173,6 +237,8 @@ login ("counterman"). Their emails are visible to the super admin under **Client
 |---|---|---|
 | `DATABASE_URL`, `DIRECT_URL` (contain the DB password) | Render → hisabpro → **Environment**; also the owner's local `render.env` (git-ignored) | Supabase → Project Settings → Database → **Reset database password**, then update both URLs on Render (percent-encode special characters, see [§13.2](#132-supabase-database)) and redeploy |
 | `JWT_SECRET` (signs every login token) | Render → Environment | Generate with `npm run gen:keys`, paste, redeploy. **Changing it signs everyone out** (desktop PCs keep working: they use device tokens) |
+| `HP_BACKUP_KEY` (encrypts the nightly cloud backups) | Render → the live service → Environment **only** | **Never change or lose it**: older backups become unreadable. A new server needs the same value |
+| Android release key and its passwords | `~/hisabpro-keys/` and `mobile/android/keystore.properties` (developer's Mac, private transfer folder) | **Never regenerate**; keep two copies |
 | `SUPER_ADMIN_EMAIL`, `SUPER_ADMIN_PASSWORD` | Render → Environment | Change there and redeploy; the seed step updates the super admin's password on each deploy |
 | Desktop **device tokens** | Hashed (SHA-256) in the `Device` table; the plain token only on that PC | Revoke the PC (super admin → client → Desktop PCs) and activate it again |
 | A PC's local login-token secret | `%APPDATA%\HisabPro\secret.key` on that PC | Generated on first start; never leaves the PC |
@@ -390,6 +456,8 @@ HP_SERVER_URL=http://localhost:3001 node server.js
 | `DESKTOP_OFFLINE_DAYS` | no | 7 | Days a PC may stay offline before it must connect to save again |
 | `ELECTRON_SKIP_BINARY_DOWNLOAD` | Render | — | `1`: skip downloading Electron during `npm ci` on the server |
 | `NODE_VERSION` | Render | — | `22` |
+| `HP_BACKUP_KEY` | prod | derived from `JWT_SECRET` | Encrypts the cloud backups ([§2.4](#24-where-every-secret-lives)) |
+| `ATTACHMENT_QUOTA_MB` | no | 25 | Phone photos allowed per shop |
 | `SYNC_LOG_DAYS` | no | 14 | Days the sync change log is kept (shops with a PC) |
 | `AUDIT_RETENTION_DAYS` | no | 365 | Days the activity log is kept |
 | `MESSAGE_RETENTION_DAYS` | no | 365 | Days WhatsApp / SMS history is kept |
@@ -520,13 +588,21 @@ All paths start with the mount. Auth = signed-in user unless noted; the permissi
 | `/api/finance` (finance.js) | accounts (`GET/POST /accounts`, `PUT/DELETE /accounts/:id`, `GET /ledger`, `GET /accounts/:id/ledger`, `POST /transfers`) · `GET /parties` · payments (`GET/POST /payments`, `DELETE /payments/:id`) · cheques (`GET/POST /cheques`, `POST /cheques/:id/clear`, `DELETE /cheques/:id`) · expenses (`GET/POST /expense-categories`, `DELETE /expense-categories/:id`, `GET/POST /expenses`, `DELETE /expenses/:id`) · capital (`GET /capital`, `POST /capital/setup`, `POST /capital`, `DELETE /capital/:id`) · taxes (`GET/POST /taxes`, `PUT/DELETE /taxes/:id`) |
 | `/api/hrm` (hrm.js) | `GET /meta` · employees (`GET /employees`, `GET /employees/next-code`, `GET/PUT/DELETE /employees/:id`, `POST /employees`, `PUT /employees/:id/documents/:kind`) · shifts · attendance (+ `POST /attendance/bulk-present`) · leaves (+ approve / reject) · payroll (`GET /payroll`, `POST /payroll/generate`, `PUT/DELETE /payroll/:id`, `POST /payroll/:id/pay`, `POST /payroll/pay-all`) · `GET /accounts` · advances · recruitment (`GET /recruitment`, postings, candidates, `PATCH /candidates/:id/stage`, `GET /candidates/:id/resume`) · appraisals · disciplinary · assets (+ return) · `GET /dashboard` |
 | `/api/reports` (reports.js) | `GET /dashboard` · `/sales` · `/purchases` · `/inventory` · `/expenses` · `/financial` · `/tax` · `/profit-loss` · `/product-performance` · `/reminders` · `/bill-profit` (each bill: sales, purchase cost, net profit; returns off their bill) · `/bill-profit/:id` (one bill product by product) |
-| `/api/settings` (settings.js) | `GET /` · `GET /users` (read-only list + 7-day activity) · `PUT /:key` (company, receipt, numbering, localization, pos) |
+| `/api/settings` (settings.js) | `GET /` · `GET /users` (the shop's users + 7-day activity) · `PUT /:key` (company, receipt, numbering, localization, pos) |
 | `/api/backup` (backup.js) | `GET /storage` · `GET /download` (full JSON of the client's business data) · `POST /import` (merge only: new ids added, existing rows never overwritten) |
 | `/api/onboarding` (onboarding.js) | `GET /` (getting-started checklist state) |
 | `/api` (sync.js, **cloud only**, device token) | `GET /desktop/status` (web answer `{isDesktop:false}`) · `POST /device/activate` (owner/manager login → device token) · `POST /sync/push` · `GET /sync/pull` · `GET /sync/snapshot` |
 | `/api/desktop` (desktop.js, **desktop only**) | `GET /status` · `POST /activate` · `POST /sync` (sync now) · `POST /server` (change server address) |
 | `/api/reports` (also) | `GET /vendors` → per vendor in the period: bought, returned, paid, owed now (the phone app's Vendor Reports) |
 | `/api/mobile` (mobile.js, cloud only, public) | `GET /android` → newest APK `{ version, versionCode, url, notes }` from `mobile/release.json` |
+| `/api/approvals` | `POST /` — admin password approval for one edit / cancel / discount / refund (one-time ticket) |
+| `/api/auth` (also, web only) | `POST /login/code` · `POST /unlock` · `GET/PATCH /profile` · `POST /email` · `POST /logout-others` · `POST /2fa/setup`, `/2fa/enable`, `/2fa/disable` |
+| `/api/pos` (also) | `PUT /sales/:id` (edit) · `POST /sales/:id/cancel` · `POST /sales/:id/delete` (owner) · `GET /sales/:id/revisions` |
+| `/api/settings` (also) | `POST /users` · `PATCH /users/:id` · `POST /users/:id/reset-password` · `GET /users/approvals` |
+| `/api/stock` (stock.js) | godowns and addas (`/locations`), `GET /at`, stock slips (`/slips`), `GET /report`, `POST /quick-add` |
+| `/api/attachments` (cloud only) | phone photos: `GET /usage`, `GET/POST /`, `GET/DELETE /:id` |
+| `/api/backups` (cloud only) | `GET /status` · `GET /` · `POST /run` · `GET /:id/download` · `POST /:id/restore` (merge only) |
+| `/api/reports` (reports-v4.js) | `/inactive-customers` · `/followups` · `/best-sellers` · `/user-sales`, `/user-sales/:userId` |
 | `/js` (pages.js) | `GET /pages.bundle.js` (all `public/js/pages/*.js` concatenated, each in its own scope) |
 | — | `GET /healthz` |
 
@@ -541,8 +617,7 @@ records who made it).
 
 ## 8. Data model
 
-[prisma/schema.prisma](../prisma/schema.prisma) is the source of truth (50 models; 51 tables in the database with
-Prisma's own `_prisma_migrations`).
+[prisma/schema.prisma](../prisma/schema.prisma) is the source of truth (the list in §8.2 covers the main ones).
 
 ### 8.1 Rules that keep sync working (never break them)
 
@@ -568,6 +643,8 @@ Prisma's own `_prisma_migrations`).
 | Platform | `Tenant` (client/shop, plan, access period, active), `User` (role, permissions JSON, lockout, tokenVersion), `Device` (desktop PC, token hash, last seen; server only), `ChangeLog` (sync log written by triggers; server only), `Counter` (running numbers and the sync floor; never synced), `AuditLog` (append-only), `Setting` (one row per client and key, JSON value), `Secret` (SMS keys; server only) |
 | Inventory | `Category`, `Brand`, `Unit`, `Color`, `Size`, `Product` (variants are child products with `parentId`), `ProductSerial`, `StockMovement` |
 | Parties & khata | `Party` (customers and vendors, `type`), `LedgerEntry` (types incl. `UDHAAR` / `BILL` = amount-only entries from the phone), `PaymentPromise` (customer promises), `VendorDue` (what to pay a vendor by when), `MessageLog` |
+| Stock places & files | `Location` (godowns, transport addas), `StockSlip`, `StockPriceLog`, `Flavor`, `Attachment` (server only) |
+| Control & safety | `SaleRevision` (bill history), `FollowUp`, `Backup` (server only) |
 | Treasury | `Account`, `AccountTxn` |
 | Sales | `Sale`, `SaleItem`, `SalePayment`, `HeldSale`, `SaleReturn`, `SaleReturnItem`, `DayClose` |
 | Purchases | `Purchase`, `PurchaseItem`, `PurchaseReturn`, `PurchaseReturnItem` |
@@ -586,6 +663,9 @@ Prisma's own `_prisma_migrations`).
 | `20261121095453_expense_source` | Expense `source` / `refId` |
 | `20261122182528_storage_limits` | Drops the AuditLog sync trigger; lets the retention job delete old audit rows |
 | `20261123103523_vendor_dues` | `VendorDue` table + its sync trigger |
+| `20261127103647_stock_price_log` | Stock & Price change history |
+| `20261130064557_phone_godowns_photos` | Godowns, stock slips, photos |
+| `20261214095047_requirements_v4` | Permissions, flavours, bill revisions, follow-ups, two-step sign-in, cloud backups |
 
 Create one with `npm run db:migrate -- --name what_changed`; hand-written SQL (triggers) goes in a migration created with
 `npx prisma migrate dev --create-only --name …`. Render applies pending migrations on every deploy.
@@ -642,8 +722,11 @@ checkbox, switch, date, `money: true` shows rupees but `readForm()` returns pais
 | Parties | `/customers`, `/vendors` (parties.js) |
 | Reports | `/reports`, `/reports/profit-loss`, `/reports/product-performance`, `/reports/bill-profit`, `/reminders` (reports.js) |
 | HRM | `/hrm/dashboard`, `/hrm/employees`, `/hrm/attendance`, `/hrm/leaves`, `/hrm/payroll`, `/hrm/recruitment`, `/hrm/performance` (hrm.js) |
+| Godowns & stock | `/godowns`, `/godowns/:id` (godowns.js), `/stock-price`, `/cost-prices` (stockprice.js) |
+| Users & profile | `/users` (users.js), `/profile` (profile.js) |
+| More reports | `/reports/inactive-customers`, `/reports/best-sellers`, `/reports/user-sales` (reports-v4.js) |
 | Finance | `/payments`, `/finance/capital`, `/banks`, `/cheques`, `/expenses`, `/finance/taxes` (finance.js) |
-| Administration | `/users`, `/settings` (tabs: Company Profile, Receipt & POS, Localization, App update on Windows) (settings.js), `/administration/backups` (backups.js) |
+| Administration | `/settings` (tabs: Company Profile, Receipt & POS, Localization, App update on Windows) (settings.js), `/administration/backups` (backups.js) |
 
 ### 9.4 Adding a screen — the pattern
 
@@ -699,10 +782,10 @@ Which tables move where is defined once in [src/sync/registry.js](../src/sync/re
 
 | Direction | Tables |
 |---|---|
-| Both ways | Setting, Category, Brand, Unit, Color, Size, Product, ProductSerial, StockMovement, Party, LedgerEntry, Account, AccountTxn, Sale, SaleItem, SalePayment, HeldSale, SaleReturn, SaleReturnItem, Purchase, PurchaseItem, PurchaseReturn, PurchaseReturnItem, Payment, ExpenseCategory, Expense, Cheque, CapitalTxn, Tax, Employee, Shift, Attendance, LeaveRequest, Payslip, Advance, JobPosting, Candidate, Appraisal, Disciplinary, AssetAssignment, PaymentPromise, MessageLog, DayClose, VendorDue |
+| Both ways | Setting, Category, Brand, Unit, Color, Size, Product, ProductSerial, StockMovement, Party, LedgerEntry, Account, AccountTxn, Sale, SaleItem, SalePayment, HeldSale, SaleReturn, SaleReturnItem, Purchase, PurchaseItem, PurchaseReturn, PurchaseReturnItem, Payment, ExpenseCategory, Expense, Cheque, CapitalTxn, Tax, Employee, Shift, Attendance, LeaveRequest, Payslip, Advance, JobPosting, Candidate, Appraisal, Disciplinary, AssetAssignment, PaymentPromise, MessageLog, DayClose, VendorDue, StockPriceLog, Location, StockSlip, Flavor, SaleRevision, FollowUp |
 | Cloud → PC only | Tenant, User |
 | PC → cloud only | AuditLog |
-| Never | Device, ChangeLog, Counter, Secret |
+| Never | Device, ChangeLog, Counter, Secret, Attachment, Backup |
 
 **On the PC** (`src/sync/client.js`, every 5 s while online):
 
@@ -731,6 +814,11 @@ Which tables move where is defined once in [src/sync/registry.js](../src/sync/re
   an older app waits instead of skipping data). The PC then downloads every table page by page from
   `GET /api/sync/snapshot?tbl=…&after=<id>` (100 rows per page for tables with images, 20 for employees/candidates,
   1000 otherwise) and continues from `resyncCursor`. New PCs and PCs that were away longer than 14 days take this path.
+
+**Server-only tables** (`Device`, `ChangeLog`, `Secret`, `Attachment`, `Backup`) do not exist in the PC's SQLite file:
+a route the PC serves must not query them (the Users page was blank on every PC until 1.0.12 because of this). Before a
+release with new screens, open every page on a simulated PC ([§5.4](#54-running-a-desktop-pc-against-your-local-cloud))
+and check its log.
 
 ### 10.4 Safety rules on the PC
 
@@ -796,7 +884,7 @@ Supabase **Pro** (8 GB) before the card turns red; then set `DB_LIMIT_MB=8192` o
 ## 12. Testing
 
 - `npm test` runs every `test/*.test.js` **one file at a time** against the **local Postgres** (it must be running:
-  `npm run db:local`). 175 tests, ≈ 1–2 minutes.
+  `npm run db:local`). 348 tests, ≈ 3–4 minutes.
 - `test/helpers.js` starts the app in-process on a free port and `setup()` creates a **fresh client with its owner** through
   the super admin API (`h.get/post/put/patch/del`, `h.user('CASHIER')` adds a user and returns their token).
 - `test/pc.js` starts a **real desktop-mode server as a child process** with its own SQLite file (`startPC`, `pcCall`,
@@ -830,11 +918,10 @@ Migrations run **before** the new code starts, so they must be compatible with t
 (and with desktop PCs that update later): add columns/tables freely; never rename or drop something old code or old PCs
 still use.
 
-> **Check (2026-11-23): the live Render service does not run migrations.** It was created by hand, and its build
-> command lacks `npm run db:deploy` (the blueprint's command has it). Until Render → hisabpro → Settings → *Build
-> Command* is set to `npm ci --include=dev && npm run build && npm run db:deploy && npm run seed`, apply every new
-> migration yourself **before pushing** ([§13.2](#132-supabase-database): `npx prisma migrate deploy` with the
-> production URLs), or the new code runs against the old database.
+> **While the old Oregon service (`hisabpro-2r1x`) still exists, apply new migrations yourself before pushing**
+> ([§13.2](#132-supabase-database): `npx prisma migrate deploy` with `render.env`). It was created by hand and its build
+> command lacks `npm run db:deploy`, so it would run new code against the old tables. The live Singapore service migrates
+> by itself. Once the old service is deleted, this step is no longer needed.
 
 ### 13.2 Supabase database
 
@@ -894,6 +981,15 @@ gh release create v1.0.1 --repo hisabpro18-del/hisabpro --target main --title "H
 
 Alternative: `GH_TOKEN=… npm run desktop:release` builds and publishes in one step with a GitHub token.
 
+With several `gh` accounts signed in, check `gh auth status` first: a push or release from an account without write
+access fails with 403 (`gh auth switch --user <account>`). The upload of the ~137 MB installer can take over 10 minutes;
+the release stays a draft until every file is up. Shops update from **Settings → App update**; do not hand out a separate
+installer unless a PC is new or cannot update itself.
+
+**Android APK:** raise `versionCode` / `versionName` in `mobile/android/app/build.gradle`, then
+`cd mobile && npm install && npx cap sync android && cd android && JAVA_HOME=<jdk 21> ./gradlew assembleRelease`
+(details in [docs/ANDROID.md](ANDROID.md)). Screen changes reach phones with the normal web deploy.
+
 Checks after releasing: `https://github.com/hisabpro18-del/hisabpro/releases/download/v1.0.1/latest.yml` shows the new
 version; on a PC, **Settings → App update → Check for updates** offers it. Notes in the release body are shown in the app.
 
@@ -908,8 +1004,7 @@ a way that breaks older installed versions — not every shop updates the same d
 
 1. Sign in as super admin → **Clients → New client**: business (shop) name as it should appear on bills, mobile, owner
    name, owner email (login), temporary password, plan, access period.
-2. Open the client → **Users → Add New User** for each staff member (role + permission ticks). Owners cannot do this
-   themselves.
+2. Add staff (role + permission ticks): the owner in **Administration → Users**, or you under the client → **Users**.
 3. Give the owner the web address and temporary password; they choose their own at first sign-in, then fill
    **Settings → Company Profile** (name, phone, address, logo) and **Receipt & POS**.
 4. For offline selling: send the latest installer link; on the shop PC, install → activate with the owner's login → done.
@@ -1026,16 +1121,14 @@ migration rather than editing an applied one.
 |---|---|
 | Custom domain | Not set up — [§13.4](#134-custom-domain-not-done-yet) |
 | Code-signing certificate | Not bought — SmartScreen warns on first install. With a certificate set `win.signAndEditExecutable` and signing options in `package.json` |
-| Windows installer on real PCs | Built and published (v1.0.0); first real-shop installs in progress — collect feedback |
-| App update end-to-end on Windows | Implemented and the feed verified; first real update will be the next release — test it on one PC first |
+| Old Oregon Render service | Still running on 2026-12-29 — delete after every PC and phone has moved |
 | Plan prices | Placeholders in `public/js/shared/plans.js` — owner to decide |
 | Database growth | Free plan 500 MB — upgrade to Supabase Pro when the storage card warns |
-| Backups | Manual `pg_dump` (no automation yet) — consider a scheduled job (e.g. GitHub Action with a secret) |
+| Backups | Nightly encrypted per-shop backup inside the same database (1.0.11). Still take a `pg_dump` off-site weekly ([§15.9](#159-back-up-and-restore-the-whole-database)) |
 | FBR POS integration | Not built |
 | Multiple branches per client | Not built |
-| Shop-side user management | Deliberately not allowed (super admin only) |
-| Super admin 2FA | Not built — use a strong unique password |
-| Android app | Prepared (project, plugin, web side, docs, tests); still to do: build tools, signing key, first build, real-phone and printer tests — [docs/ANDROID.md](ANDROID.md) |
+| Super admin two-step sign-in | Available in My Profile — turn it on |
+| Android app | Signing key made and APKs built (latest 1.0.3); not published on GitHub (`mobile/release.json` is empty, so phones get no update notice) — [docs/ANDROID.md](ANDROID.md) |
 
 ---
 
@@ -1054,6 +1147,11 @@ migration rather than editing an applied one.
 | 2026-11-23 | Imports from spreadsheets with downloadable templates (products, categories, brands, customers with old udhaar, vendors) after a shop's product upload failed; Windows app 1.0.1 released (Settings → App update) |
 | 2026-11-23 | Shop feedback (Punjabi): top two buttons for customers (Payment = udhaar given, Receipt); Godown Stock + **Vendors** (profiles, goods received, payments, pay-by dates with a phone alarm); expenses moved to a small button. Two code reviews (20 fixes). App 1.0.2 |
 | 2026-11-23 | The phone app is the **owner's ledger app only**: Payment, Receipt, Reports, All Accounts, Stock, Vendor Reports + Reminders (owner's sketch). POS and everything else stay on the web and the Windows app |
+| 2026-11-27 | Counter requests: wholesale per line, CTN/PCS keys, thermal receipt (thin text, bold product names), Sales Return search. Apps 1.0.4–1.0.7 |
+| 2026-11-30 | Phone app: vendor and customer ledgers, photos, godowns, transport addas, reports. 1.0.8 |
+| 2026-12-09 | Mali Traders requirements (POS keys, Godown Management, purchase edit/delete, bill layouts). 1.0.9–1.0.10 |
+| 2026-12-14 | Requirements v4 (permissions and approvals, owner-managed users, two-step, flavours, reports, nightly cloud backup), Print A5. 1.0.11–1.0.12 |
+| 2026-12-25 | Owner can delete a dummy or test bill. 1.0.13 |
 
 The original plan with the phase table is in [PLAN.md](../PLAN.md); short coding rules in [docs/DEV.md](DEV.md).
 
