@@ -22,6 +22,7 @@ const conf = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirnam
 process.env.MODE = 'desktop';
 process.env.DATABASE_URL = `file:${dbFile.replace(/\\/g, '/')}?connection_limit=1`;
 process.env.JWT_SECRET = fs.readFileSync(secretFile, 'utf8').trim();
+process.env.HP_BACKUP_DIR = process.env.HP_BACKUP_DIR || path.join(app.getPath('documents'), 'HisabPro Backups'); // monthly backup files
 process.env.HP_SERVER_URL = process.env.HP_SERVER_URL || conf.serverUrl || '';
 process.env.HP_SERVER_REPLACES = (conf.replaces || []).join(' '); // old server addresses: activated PCs move to serverUrl
 process.env.DESKTOP_OFFLINE_DAYS = String(conf.offlineDays || 7);
@@ -85,6 +86,12 @@ ipcMain.handle('copy-image', (event, dataUrl) => {
     if (img.isEmpty()) return { ok: false };
     clipboard.writeImage(img);
     return { ok: true };
+});
+
+// Database Backups → Open folder: the monthly backup files
+ipcMain.handle('open-backup-folder', async () => {
+    fs.mkdirSync(process.env.HP_BACKUP_DIR, { recursive: true });
+    return { ok: !(await shell.openPath(process.env.HP_BACKUP_DIR)) };
 });
 
 // ── app updates (Settings → App update) ──

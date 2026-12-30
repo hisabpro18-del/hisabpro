@@ -3,7 +3,7 @@
 // records are added, existing ones are skipped). Layout follows reference/REFERENCE.md › Database Backups.
 const { html, icon, api, ui, fmt, t } = HP;
 
-const MAX_IMPORT = 15 * 1024 * 1024;
+const maxImport = () => (HP.isDesktop ? 250 : 15) * 1024 * 1024; // the PC's own monthly files can be big
 const BACKUP_TYPE = 'application/vnd.hisabpro.backup+json'; // lets the server take files above the normal 3 MB limit
 const size = b => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : b >= 1024 ? `${Math.round(b / 1024)} KB` : `${b} B`);
 const label = m => m.replace(/([a-z])([A-Z])/g, '$1 $2');
@@ -64,6 +64,17 @@ function desktopCloudCard() {
         <p class="mt-2 text-xs text-muted">${t('If this computer breaks: install HisabPro on a new PC and activate it — all your data comes back from the cloud.')}</p></div></div></div>`;
 }
 
+// Windows app: backup files on this PC (one by itself every month, or Save backup now)
+function pcCard(s) {
+    const last = s.files[0];
+    return html`<div class="card card-pad mb-6"><div class="flex flex-wrap items-start justify-between gap-3"><div class="flex items-start gap-3"><span class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-good-soft text-good">${icon('database', 'w-5 h-5')}</span>
+        <div><div class="font-semibold">${t('Monthly backup on this PC')}</div><p class="mt-1 max-w-xl text-sm text-muted">${t('Every month a copy of all your data is saved by itself in the folder below. Copy it to a USB now and then: if this computer breaks, its files are lost with it.')}</p></div></div>
+        <div class="flex gap-2">${window.hpDesktop && window.hpDesktop.openBackupFolder ? html`<button class="btn btn-outline" data-pcopen>${icon('file')}${t('Open folder')}</button>` : ''}<button class="btn btn-primary" data-pcsave>${icon('download')}${t('Save backup now')}</button></div></div>
+      <div class="mt-4 break-all rounded-xl bg-surface-2 px-4 py-3 text-sm"><div class="font-mono text-xs">${s.folder}</div>
+        <div class="mt-1">${last ? html`${t('Last backup')}: <b>${fmt.dateTime(last.at)}</b> · ${last.name} · ${size(last.bytes)} · ${s.count} ${t('files')}` : html`<span class="text-warn">${t('No backup file yet.')}</span>`}</div>
+        ${s.lastError ? html`<div class="mt-1 text-bad">${t('The last backup failed')}: ${s.lastError}</div>` : ''}</div></div>`;
+}
+
 async function postBackup(text) {
     let res;
     try { res = await fetch('/api/backup/import', { method: 'POST', headers: { 'Content-Type': BACKUP_TYPE, Authorization: 'Bearer ' + api.token() }, body: text }); }
@@ -79,12 +90,13 @@ HP.page('/administration/backups', {
     async render(el) {
         const charts = [];
         const desktop = !!HP.isDesktop;
-        const [st, cloud] = await Promise.all([api.get('/api/backup/storage'), desktop ? null : api.get('/api/backups')]);
+        const [st, cloud, pc] = await Promise.all([api.get('/api/backup/storage'), desktop ? null : api.get('/api/backups'), desktop ? api.get('/api/pc-backup') : null]);
         const used = Math.max(st.usedPct, st.usedBytes ? 0.1 : 0);
         ui.mount(el, html`<div class="mx-auto max-w-5xl">
           <div class="mb-6 flex items-start gap-3"><div class="mt-0.5 flex h-10 w-10 items-center justify-center rounded-xl bg-accent-soft text-accent">${icon('database', 'w-5 h-5')}</div>
             <div><h1 class="text-2xl font-bold tracking-tight">Database Backups</h1><p class="mt-1 text-sm text-muted">Enterprise-grade data protection and recovery controls</p></div></div>
 
+          ${desktop ? html`<div data-pc>${pcCard(pc)}</div>` : ''}
           <div class="mb-6" data-cloud>${desktop ? desktopCloudCard() : cloudCard(cloud)}</div>
 
           <div class="card card-pad"><div class="font-semibold">Database Health & Storage</div><div class="mt-0.5 text-xs text-muted">Live storage allocation — 2.5D depth view</div>
@@ -152,6 +164,12 @@ HP.page('/administration/backups', {
             try { importResult(await api.post(`/api/backups/${btn.dataset.restore}/restore`), t('Restore finished')); } catch (err) { ui.fail(err); } finally { btn.disabled = false; }
         });
 
+        ui.on(el, 'click', '[data-pcopen]', () => window.hpDesktop.openBackupFolder());
+        ui.on(el, 'click', '[data-pcsave]', async (e, btn) => {
+            btn.disabled = true;
+            try { const r = await api.post('/api/pc-backup'); ui.toast(`${t('Backup saved')}: ${r.name}`); } catch (err) { ui.fail(err); }
+            try { ui.mount(el.querySelector('[data-pc]'), pcCard(await api.get('/api/pc-backup'))); } catch (err) { ui.fail(err); }
+        });
         ui.on(el, 'click', '[data-download]', async (e, btn) => {
             btn.disabled = true;
             try { await api.download('/api/backup/download'); ui.toast('Backup downloaded'); } catch (err) { ui.fail(err); } finally { btn.disabled = false; }
@@ -161,7 +179,7 @@ HP.page('/administration/backups', {
             input.value = '';
             if (!file) return;
             try {
-                if (file.size > MAX_IMPORT) throw new Error('The file is larger than 15 MB.');
+                if (file.size > maxImport()) throw new Error(`The file is larger than ${maxImport() / 1048576} MB.`);
                 const text = await file.text();
                 let meta;
                 try { meta = JSON.parse(text); } catch { throw new Error('This file is not a HisabPro backup (it is not JSON).'); }

@@ -19,7 +19,7 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
     const port = await freePort();
     let log = '';
     const pc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-        env: { ...process.env, MODE: 'desktop', PORT: String(port), DATABASE_URL: `file:${path.join(dir, 'pc.db')}?connection_limit=1`, JWT_SECRET: 'desktop-modules-secret-'.padEnd(48, 'y'), HP_SYNC_INTERVAL_MS: '700' },
+        env: { ...process.env, MODE: 'desktop', PORT: String(port), DATABASE_URL: `file:${path.join(dir, 'pc.db')}?connection_limit=1`, JWT_SECRET: 'desktop-modules-secret-'.padEnd(48, 'y'), HP_SYNC_INTERVAL_MS: '700', HP_BACKUP_DIR: path.join(dir, 'backups') },
         stdio: ['ignore', 'pipe', 'pipe'],
     });
     pc.stdout.on('data', d => { log += d; }); pc.stderr.on('data', d => { log += d; });
@@ -35,6 +35,16 @@ test('desktop PC runs every module on SQLite and syncs it all', { timeout: 18000
         const d = ok(await call('GET', '/api/settings/users', null, tk), 'users');
         assert.ok(d.users.some(u => u.self));
         ok(await call('GET', '/api/settings/users/approvals', null, tk), 'approvals');
+    });
+
+    await t.test('backup file on the PC: none, saved, listed, and it imports again', async () => {
+        assert.deepEqual(ok(await call('GET', '/api/pc-backup', null, tk), 'status').files, []);
+        const r = ok(await call('POST', '/api/pc-backup', {}, tk), 'save');
+        const s = ok(await call('GET', '/api/pc-backup', null, tk), 'status');
+        assert.deepEqual(s.files.map(f => f.name), [r.name]);
+        const file = JSON.parse(fs.readFileSync(path.join(dir, 'backups', r.name), 'utf8'));
+        assert.equal(file.app, 'HisabPro');
+        assert.equal(ok(await call('POST', '/api/backup/import', file, tk), 'import').totalAdded, 0, 'everything is already there');
     });
 
     const units = ok(await call('GET', '/api/inventory/master/units', null, tk), 'units');

@@ -17,7 +17,7 @@ const EXPORT = can('data.export');
 const QUOTA_BYTES = backups.QUOTA_BYTES;
 // the import arrives as application/vnd.hisabpro.backup+json so the app-wide 3 MB JSON parser leaves it to this route
 const BACKUP_TYPE = 'application/vnd.hisabpro.backup+json';
-const bigJson = express.json({ limit: '16mb', type: [BACKUP_TYPE, 'application/json'] });
+const bigJson = express.json({ limit: isDesktop ? '300mb' : '16mb', type: [BACKUP_TYPE, 'application/json'] });
 
 const plain = v => (typeof v === 'bigint' ? Number(v) : v);
 

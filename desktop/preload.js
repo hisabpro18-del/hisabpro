@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('hpDesktop', {
     printSilent: () => ipcRenderer.invoke('print-silent'),
     copyImage: dataUrl => ipcRenderer.invoke('copy-image', dataUrl),
     info: () => ipcRenderer.invoke('app-info'),
+    openBackupFolder: () => ipcRenderer.invoke('open-backup-folder'),
     updates: {
         state: () => ipcRenderer.invoke('update-state'),
         check: () => ipcRenderer.invoke('update-check'),

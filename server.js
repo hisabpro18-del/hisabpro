@@ -58,7 +58,7 @@ function createApp() {
 
 // start listening (and, on a desktop PC, the local database and the sync worker)
 async function startServer(port = config.PORT) {
-    if (config.isDesktop) await require('./src/sync/client').start();
+    if (config.isDesktop) { await require('./src/sync/client').start(); require('./src/services/pc-backup').start(); }
     else if (process.env.HP_NO_SCHEDULER !== '1') require('./src/services/scheduler').start(); // automatic SMS reminders
     const app = createApp();
     return new Promise(resolve => {
