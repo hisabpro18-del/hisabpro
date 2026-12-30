@@ -25,6 +25,16 @@ const VIEW = can('sales.view', 'sales.create', 'sales.delete');
 // a return / refund: sales.delete, or a user who sells with the admin's password for that bill (REFUND approval)
 const RETURN = can('sales.delete', 'sales.create');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// ── items typed on the bill (not in the product list) ──
+// Every bill line belongs to a product, so each shop has one hidden SERVICE product for them: service = no stock, deleted =
+// never listed anywhere. The line keeps the name and price typed at the counter. Made on first use; syncs like any product.
+const customItemId = t => `custom-item-${t}`;
+const isCustomItem = id => String(id || '').startsWith('custom-item-');
+async function customItem(tx, t) {
+    const id = customItemId(t);
+    return (await tx.product.findFirst({ where: { id, tenantId: t } }))
+        || tx.product.create({ data: { id, tenantId: t, type: 'SERVICE', name: 'Custom item', active: false, stockAlertOn: false, deletedAt: new Date() } });
+}
 const parseUnits = s => { try { return JSON.parse(s || '[]'); } catch { return []; } };
 // a cashier (sales.create only) opens just their own sales; returns staff must open any sale to return it
 // child rows of a sale, only this client's (a row pushed by another client's PC under this sale's id never shows)
@@ -90,6 +100,7 @@ router.get('/customers/:id/last-prices', can('sales.create', 'parties.manage'), 
     const dateOf = Object.fromEntries(sales.map(s => [s.id, s.date]));
     const out = {};
     for (const it of items.sort((a, b) => dateOf[b.saleId] - dateOf[a.saleId])) {
+        if (isCustomItem(it.productId)) continue; // typed items have no "last price": they are all different things
         const key = `${it.productId}:${it.unitId || ''}`;
         if (!out[key]) out[key] = { productId: it.productId, unitId: it.unitId, price: N(it.price), unitName: it.unitName, date: dateOf[it.saleId] };
     }
@@ -139,14 +150,17 @@ function listPrice(p, unitId, factor, mode) {
 async function prepareBill(tx, t, req, d, { edit = null } = {}) {
     const all = await settings.getAll(t, tx);
     const oldItems = edit ? (edit.items || []).filter(i => !i.deletedAt) : [];
-    const ids = [...new Set([...d.items.map(i => String(i.productId)), ...oldItems.map(i => i.productId)])];
+    if (d.items.some(i => i.custom === true)) await customItem(tx, t);
+    const sent = d.items.map(i => (i.custom === true ? { ...i, productId: customItemId(t), unitId: null, serial: '' } : i));
+    const ids = [...new Set([...sent.map(i => String(i.productId)), ...oldItems.map(i => i.productId)])];
     const products = await tx.product.findMany({ where: { tenantId: t, id: { in: ids } } });
     const byId = Object.fromEntries(products.map(p => [p.id, p]));
     const pool = {};
     for (const i of oldItems) (pool[`${i.productId}:${i.unitId || ''}`] = pool[`${i.productId}:${i.unitId || ''}`] || []).push(i);
-    const lines = d.items.map((it, i) => {
+    const lines = sent.map((it, i) => {
         const p = byId[it.productId];
-        if (!p || p.deletedAt) throw new HttpError(400, `Line ${i + 1}: that product no longer exists.`);
+        const custom = !!p && p.id === customItemId(t);
+        if (!p || (p.deletedAt && !custom)) throw new HttpError(400, `Line ${i + 1}: that product no longer exists.`);
         if (p.type === 'VARIANT') throw new HttpError(400, `Line ${i + 1}: choose a colour/size/flavour of "${p.name}".`);
         const qty = Calc.q3(num(it.qty, `Line ${i + 1} quantity`, { min: 0.001, max: 1e7, allowEmpty: false }));
         let factor = 1, unitName = '', unitId = p.baseUnitId;
@@ -169,15 +183,20 @@ async function prepareBill(tx, t, req, d, { edit = null } = {}) {
         // each line may be sold at retail or wholesale (the POS W button); a line that says nothing follows the bill
         const linePrice = it.priceMode === 'WHOLESALE' || it.priceMode === 'RETAIL' ? it.priceMode : d.priceMode;
         const left = pool[`${p.id}:${unitId || ''}`];
-        const orig = left && left.length ? left.shift() : null;
-        return { p, orig, qty, factor, unitId, unitName, price, linePrice, lineDiscount: paisa(it.lineDiscount, `Line ${i + 1} discount`), serial, note: str(it.note, 200) };
+        // typed items share one product: an edited bill's line is found again by its name
+        const name = custom ? str(it.name, 120) : '';
+        if (custom && !name) throw new HttpError(400, `Line ${i + 1}: write the item's name.`);
+        if (custom && price === null) throw new HttpError(400, `Line ${i + 1}: write the price of "${name}".`);
+        const at = left && left.length ? (custom ? left.findIndex(o => o.name === name) : 0) : -1;
+        const orig = at >= 0 ? left.splice(at, 1)[0] : null;
+        return { p, orig, custom, name, qty, factor, unitId, unitName, price, linePrice, lineDiscount: paisa(it.lineDiscount, `Line ${i + 1} discount`), serial, note: str(it.note, 200) };
     });
     // unit names for the receipt
     const unitIds = [...new Set(lines.map(l => l.unitId).filter(Boolean))];
     const units = Object.fromEntries((await tx.unit.findMany({ where: { tenantId: t, id: { in: unitIds } } })).map(u => [u.id, u.shortCode]));
     for (const l of lines) {
         l.unitName = units[l.unitId] || '';
-        l.list = listPrice(l.p, l.unitId, l.factor, l.linePrice);
+        l.list = l.custom ? l.price : listPrice(l.p, l.unitId, l.factor, l.linePrice);
         if (l.price === null) l.price = l.list;
     }
     const taxes = await activeTaxes(t, tx);
@@ -195,7 +214,7 @@ async function prepareBill(tx, t, req, d, { edit = null } = {}) {
     let before = null;
     if (edit) {
         const mode = edit.priceMode || 'RETAIL';
-        const listOf = i => { const p = byId[i.productId]; return p ? Calc.round(i.qty * listPrice(p, i.unitId || p.baseUnitId, Number(i.factor) || 1, mode)) : N(i.total) - N(i.tax); };
+        const listOf = i => { const p = isCustomItem(i.productId) ? null : byId[i.productId]; return p ? Calc.round(i.qty * listPrice(p, i.unitId || p.baseUnitId, Number(i.factor) || 1, mode)) : N(i.total) - N(i.tax); };
         before = Calc.listDiscount(oldItems.map(listOf), { lines: oldItems.map(i => ({ total: N(i.total), tax: N(i.tax) })) });
     }
     const overLimit = limit > 0 && eff.pct > limit && !(before && eff.pct <= before.pct + 0.01);
@@ -247,8 +266,8 @@ async function prepareBill(tx, t, req, d, { edit = null } = {}) {
         const baseQty = Calc.q3(l.qty / l.factor);
         const o = l.orig;
         return {
-            tenantId: t, productId: l.p.id, name: o ? o.name : l.p.name, variantLabel: o ? o.variantLabel : l.p.variantLabel, unitId: l.unitId, unitName: l.unitName, factor: l.factor,
-            qty: l.qty, baseQty, price: B(Calc.round(l.price)), mrp: o ? o.mrp : l.p.retailPrice && l.factor === 1 ? l.p.retailPrice : B(Calc.round(N(l.p.retailPrice) / l.factor)),
+            tenantId: t, productId: l.p.id, name: l.custom ? l.name : o ? o.name : l.p.name, variantLabel: o ? o.variantLabel : l.p.variantLabel, unitId: l.unitId, unitName: l.unitName, factor: l.factor,
+            qty: l.qty, baseQty, price: B(Calc.round(l.price)), mrp: o ? o.mrp : l.custom ? B(Calc.round(l.price)) : l.p.retailPrice && l.factor === 1 ? l.p.retailPrice : B(Calc.round(N(l.p.retailPrice) / l.factor)),
             gross: B(c.gross), discount: B(c.discount), taxRate: c.taxRate, tax: B(c.tax), total: B(c.total), cost: o ? o.cost : l.p.cost, serial: l.serial, note: l.note,
         };
     });

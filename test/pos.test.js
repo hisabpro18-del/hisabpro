@@ -44,6 +44,22 @@ test('POS: sales, units, credit, payments, idempotency, serials, held carts, ret
         assert.equal(r.data.total, 48000);
     });
 
+    await t.test('an item not in the product list: its name and price go on the bill, no stock, hidden from the list', async () => {
+        const pay = amount => [{ method: 'CASH', amount }];
+        const r = await h.post('/api/pos/sales', { items: [{ custom: true, name: 'Loose bundle', qty: 3, price: 5000 }, { custom: true, name: 'Rope', qty: 1, price: 2000 }], payments: pay(17000) });
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        assert.equal(r.data.total, 17000);
+        assert.deepEqual(r.data.items.map(i => i.name).sort(), ['Loose bundle', 'Rope']);
+        const listed = (await h.get('/api/inventory/catalog')).data;
+        assert.ok(!listed.some(p => p.name === 'Custom item'), 'the hidden product is not in the POS list');
+        // editing the bill and removing the first typed line keeps the other line's own name and price
+        const e = await h.put('/api/pos/sales/' + r.data.id, { items: [{ custom: true, productId: r.data.items[0].productId, name: 'Rope', qty: 2, price: 2000 }], payments: pay(4000), reason: 'bundle not taken' });
+        assert.equal(e.status, 200, JSON.stringify(e.data));
+        assert.deepEqual(e.data.items.map(i => [i.name, i.total]), [['Rope', 4000]]);
+        assert.equal((await h.post('/api/pos/sales', { items: [{ custom: true, name: '', qty: 1, price: 100 }], payments: pay(100) })).status, 400);
+        assert.equal((await h.post('/api/pos/sales', { items: [{ custom: true, name: 'No price', qty: 1 }], payments: pay(100) })).status, 400);
+    });
+
     await t.test('walk-in sale must be paid in full', async () => {
         const r = await h.post('/api/pos/sales', { items: [{ productId: soap, qty: 1 }], payments: [{ method: 'CASH', amount: 5000 }] });
         assert.equal(r.status, 400);

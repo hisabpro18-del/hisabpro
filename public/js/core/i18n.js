@@ -15,7 +15,7 @@
         'Live / Online': 'آن لائن', 'Offline': 'آف لائن', 'Syncing': 'ہم آہنگی جاری', 'Search': 'تلاش', 'Save': 'محفوظ کریں', 'Cancel': 'منسوخ',
         'Close': 'بند کریں', 'Edit': 'ترمیم', 'Delete': 'حذف کریں', 'Add': 'شامل کریں', 'New': 'نیا', 'Print': 'پرنٹ', 'Total': 'کل', 'Subtotal': 'ذیلی کل',
         'Discount': 'رعایت', 'Tax': 'ٹیکس', 'Paid': 'ادا شدہ', 'Due': 'بقایا', 'Cash': 'نقد', 'Card': 'کارڈ', 'Bank': 'بینک', 'Charge': 'وصول کریں',
-        'Hold': 'روکیں', 'Current Sale': 'موجودہ فروخت', 'Walk-in Customer': 'عام گاہک', 'Credit (Udhar)': 'ادھار', 'Tap a product to begin': 'شروع کرنے کے لیے پروڈکٹ منتخب کریں',
+        'Hold': 'روکیں', 'Other item': 'دوسری چیز', 'Add to bill': 'بل میں شامل کریں', 'Current Sale': 'موجودہ فروخت', 'Walk-in Customer': 'عام گاہک', 'Credit (Udhar)': 'ادھار', 'Tap a product to begin': 'شروع کرنے کے لیے پروڈکٹ منتخب کریں',
         'Split Payment': 'تقسیم ادائیگی', 'Remaining Balance': 'باقی رقم', 'Change': 'بقایا واپسی', 'View Held Sales': 'رکی ہوئی فروخت',
         'Search / Barcode / Formula': 'تلاش / بارکوڈ / فارمولا', 'All': 'سب', 'Customer name (receipt only)': 'گاہک کا نام (رسید کے لیے)',
         'Sign In': 'سائن ان', 'Email': 'ای میل', 'Password': 'پاس ورڈ', 'Secure workspace · Tenant login': 'محفوظ ورک اسپیس · دکان لاگ ان',

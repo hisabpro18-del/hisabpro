@@ -104,6 +104,7 @@ HP.page('/pos', {
                 <div class="flex items-center gap-2"><button type="button" class="btn-icon hidden lg:inline-flex" data-navtoggle aria-pressed="${navHidden() ? 'true' : 'false'}" aria-label="${navHidden() ? t('Show menu') : t('Hide menu')}" title="${navHidden() ? t('Show menu') : t('Hide menu')}">${icon(navHidden() ? 'menu' : 'panelLeft', 'w-5 h-5 rtl:-scale-x-100')}</button>
                   <h1 class="text-2xl font-bold">${t('POS Terminal')}</h1></div>
                 <div class="flex flex-wrap items-center gap-2"><span class="flex items-center gap-1">${ui.seg('price', [['RETAIL', 'Retail price'], ['WHOLESALE', 'Wholesale price']], billMode())}${kbd('F2')}</span>${ui.seg('view', [['VISUAL', 'Visual / Touch'], ['RETAIL', 'Retail / Barcode']], P.view)}
+                  <button class="btn btn-outline" data-custom title="${t('Write an item that is not in your product list')}">${icon('plus')}${t('Other item')}</button>
                   <button class="btn btn-outline" data-held>${t('View Held Sales')}${kbd('F5', 'ms-1')}</button></div></div>
               <div class="relative mb-3"><span class="absolute inset-y-0 start-3 flex items-center text-muted">${icon('search')}</span>
                 <input class="input h-11 ps-9 pe-12" placeholder="${t('Search / Barcode / Formula — 24*code adds 24')}" data-search value="${q}" autocomplete="off">${HP.native && HP.native.isApp() ? html`<button type="button" class="btn-icon absolute end-1 top-1 !h-9 !w-9 border-0" data-camscan aria-label="${t('Scan with camera')}" title="${t('Scan with camera')}">${icon('camera')}</button>` : html`<span class="kbd absolute end-3 top-3">F1</span>`}</div>
@@ -111,6 +112,7 @@ HP.page('/pos', {
               <div data-products>${productsHtml(list)}</div>`);
         }
         function productsHtml(list) {
+            if (!list.length && q.trim()) return html`${ui.empty({ iconName: 'package', title: 'No products match', text: 'Try another search, or write it straight onto the bill.' })}<div class="text-center"><button class="btn btn-primary" data-custom="${q.trim()}">${icon('plus')}${t('Add to bill')}: ${q.trim()}</button></div>`;
             if (!list.length) return ui.empty({ iconName: 'package', title: catalog.length ? 'No products match' : 'No products yet', text: catalog.length ? 'Try another search or category.' : 'Add products under Inventory → Products.' });
             if (P.view === 'RETAIL') return html`<div class="card overflow-hidden"><table class="tbl" data-nopage><thead><tr><th>SKU / Barcode</th><th>Name</th><th class="!text-right">Price</th><th class="!text-right">Stock</th></tr></thead><tbody>${list.map((p, k) => html`<tr class="cursor-pointer ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-muted' : ''} ${k === hi ? 'bg-accent-soft outline-2 outline-accent' : ''}" data-add="${p.id}" ${k === hi ? raw('data-hi') : ''}><td class="font-mono text-xs text-muted">${p.barcode || p.sku || '—'}</td><td class="font-semibold">${p.name}</td><td class="num whitespace-nowrap">${fmt.money(basePrice(p))}</td><td class="num ${p.type !== 'SERVICE' && p.stock <= 0 ? 'text-bad' : ''}">${p.type === 'SERVICE' ? '—' : fmt.qty(p.stock - inCart(p.id))}</td></tr>`)}</tbody></table></div>`;
             return html`<div class="@container"><div class="grid grid-cols-2 gap-3 @lg:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-5 @7xl:grid-cols-6">${list.map((p, k) => {
@@ -159,10 +161,10 @@ HP.page('/pos', {
                       <div class="flex items-center gap-1"><button class="btn-icon !h-7 !w-7" data-dec="${i}" aria-label="Less">${icon('minus', 'w-3.5 h-3.5')}</button>
                         <div class="min-w-[3.5rem] text-center"><div class="text-sm font-semibold tabular-nums">${fmt.qty(l.qty)}</div>${l.unitName ? html`<div class="text-[10px] leading-none text-muted">${l.unitName}</div>` : ''}</div>
                         <button class="btn-icon !h-7 !w-7" data-inc="${i}" aria-label="More">${icon('plus', 'w-3.5 h-3.5')}</button></div>
-                      <span class="text-xs text-muted tabular-nums">× ${fmt.money(l.price)}${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) && !l.custom ? ` · ${t('wholesale')}` : ''}${l.custom ? ` · ${t('own price')}` : ''}${l.lineDiscount ? ` · disc ${fmt.money(l.lineDiscount)}` : ''}</span>
+                      <span class="text-xs text-muted tabular-nums">× ${fmt.money(l.price)}${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) && !l.custom ? ` · ${t('wholesale')}` : ''}${l.custom && !l.adhoc ? ` · ${t('own price')}` : ''}${l.lineDiscount ? ` · disc ${fmt.money(l.lineDiscount)}` : ''}</span>
                       <div class="ms-auto flex items-center gap-1">
-                        <button class="flex h-7 w-7 items-center justify-center rounded-full border text-[11px] font-bold ${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) ? 'border-accent bg-accent text-white' : 'border-line text-muted hover:bg-surface-2'}" data-ws="${i}" aria-pressed="${lineMode(l) === 'WHOLESALE' ? 'true' : 'false'}" title="${lineMode(l) === 'WHOLESALE' ? 'Wholesale price: click for the retail price' : hasWholesale(byId[l.productId]) ? `Retail price: click for the wholesale price (${fmt.money(unitPrice(byId[l.productId], l.unitId, 'WHOLESALE'))})` : 'No wholesale price is saved for this product'}">W</button>
-                        <button class="flex h-7 w-7 items-center justify-center rounded-full border border-line text-[10px] font-bold text-muted hover:bg-surface-2" data-w="${i}" title="Sell by amount / weight">Rs</button>
+                        ${l.adhoc ? '' : html`<button class="flex h-7 w-7 items-center justify-center rounded-full border text-[11px] font-bold ${lineMode(l) === 'WHOLESALE' && hasWholesale(byId[l.productId]) ? 'border-accent bg-accent text-white' : 'border-line text-muted hover:bg-surface-2'}" data-ws="${i}" aria-pressed="${lineMode(l) === 'WHOLESALE' ? 'true' : 'false'}" title="${lineMode(l) === 'WHOLESALE' ? 'Wholesale price: click for the retail price' : hasWholesale(byId[l.productId]) ? `Retail price: click for the wholesale price (${fmt.money(unitPrice(byId[l.productId], l.unitId, 'WHOLESALE'))})` : 'No wholesale price is saved for this product'}">W</button>
+                        <button class="flex h-7 w-7 items-center justify-center rounded-full border border-line text-[10px] font-bold text-muted hover:bg-surface-2" data-w="${i}" title="Sell by amount / weight">Rs</button>`}
                         <button class="flex h-7 items-center rounded-full border border-line px-2 text-[11px] text-muted hover:bg-surface-2 hover:text-ink" data-note="${i}" title="${t('Note / discount')}">${icon('percent', 'w-3 h-3')}</button>
                         <button class="flex h-7 w-7 items-center justify-center text-muted hover:text-rose-600" data-rm="${i}" aria-label="Remove item">${icon('trash', 'w-4 h-4')}</button></div></div>
                     ${l.note || (cu && lastPrices[`${l.productId}:${l.unitId || ''}`]) ? html`<div class="mt-0.5 text-[11px] text-muted">${l.note ? html`<span>${l.note}</span>` : ''}${cu && lastPrices[`${l.productId}:${l.unitId || ''}`] ? html`${l.note ? ' · ' : ''}<button class="text-accent" data-lastrate="${i}" title="Use this customer's last rate">last ${fmt.money(lastPrices[`${l.productId}:${l.unitId || ''}`].price)}</button>` : ''}</div>` : ''}</div>`)
@@ -224,6 +226,18 @@ HP.page('/pos', {
             else { sel = cart.lines.length; cart.lines.push({ key: uuid(), productId: p.id, name: p.name, variantLabel: p.variantLabel, unitId, unitName, factor, qty: Calc.q3(qty), price: price ?? unitPrice(p, unitId), pm: cart.priceMode, taxRate: p.taxRate, lineDiscount: 0, note: '', serial: serial || '', weighed: price !== undefined || qty % 1 !== 0 }); }
             // the search box is not redrawn: the cursor stays in it, ready for the next scan
             refreshProducts(); drawRight();
+        }
+        // an item that is not in the product list: its name and price are written here and printed on the bill (no stock)
+        function customDialog(name = '') {
+            ui.formDrawer({ title: t('Other item'), subtitle: t('Not in your product list: it goes on this bill only, stock does not change'), submit: t('Add to bill'),
+                body: ui.grid(ui.field({ label: 'Item name', name: 'name', value: name, required: true }), ui.field({ label: 'Qty', name: 'qty', type: 'number', value: 1, half: true, required: true }), ui.field({ label: 'Price of one (Rs)', name: 'price', money: true, half: true, required: true })),
+                onSubmit(v, d) {
+                    const nm = String(v.name || '').trim(), qty = Calc.q3(Number(v.qty));
+                    if (!nm || !(qty > 0) || !(Number(v.price) > 0)) return ui.toast(t('Write the name, quantity and price.'), 'error');
+                    sel = cart.lines.length;
+                    cart.lines.push({ key: uuid(), adhoc: true, custom: true, productId: null, name: nm.slice(0, 120), variantLabel: '', unitId: null, unitName: '', factor: 1, qty, price: Number(v.price), pm: cart.priceMode, taxRate: 0, lineDiscount: 0, note: '', serial: '', weighed: false });
+                    d.close(); draw(); focusSearch();
+                } });
         }
         const focusSearch = () => setTimeout(() => { if (!document.querySelector('#overlay-root .modal, #overlay-root .drawer')) left.querySelector('[data-search]')?.focus(); }, 40);
         let lastPrices = {};
@@ -377,7 +391,7 @@ HP.page('/pos', {
             const t2 = totals();
             return {
                 clientId: cart.clientId, mode: cart.mode, priceMode: billMode() === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL', customerId: cart.customer ? cart.customer.id : null, customerName: cart.customerName,
-                items: cart.lines.map(l => ({ productId: l.productId, unitId: l.unitId, qty: l.qty, priceMode: lineMode(l), price: l.custom || l.weighed ? Math.round(l.price * 10000) / 10000 : undefined, lineDiscount: l.lineDiscount || 0, serial: l.serial, note: l.note })),
+                items: cart.lines.map(l => ({ productId: l.productId, ...(l.adhoc ? { custom: true, name: l.name } : {}), unitId: l.unitId, qty: l.qty, priceMode: lineMode(l), price: l.custom || l.weighed ? Math.round(l.price * 10000) / 10000 : undefined, lineDiscount: l.lineDiscount || 0, serial: l.serial, note: l.note })),
                 discountType: cart.discountType, discountValue: cart.discountType === 'PERCENT' ? Number(cart.discountValue) || 0 : fmt.toPaisa(cart.discountValue),
                 roundOff: cart.round && roundTo > 0 ? t2.roundOff || true : 0,
                 payments: t2.pays.filter(p => p.amount > 0),
@@ -505,11 +519,12 @@ HP.page('/pos', {
             c.lines = s.items.map(i => {
                 const p = byId[i.productId];
                 const qty = Number(i.qty);
+                const adhoc = String(i.productId).startsWith('custom-item-');
                 const price = qty ? Math.round(Number(i.gross) / qty * 10000) / 10000 : Number(i.price);
                 // the bill's price stays; it is marked as its own price only when it is not the product's list price
                 const list = p ? unitPrice(p, i.unitId || null, c.priceMode) : null;
                 // the bill keeps the tax rate it was made with (the server keeps the bill's own rate, cost and name too)
-                return { key: uuid(), productId: i.productId, name: i.name, variantLabel: i.variantLabel || '', unitId: i.unitId || null, unitName: i.unitName || '', factor: Number(i.factor) || 1, qty, price, pm: c.priceMode, taxRate: Number(i.taxRate) || 0, fixedRate: true, lineDiscount: 0, note: i.note || '', serial: i.serial || '', custom: list === null || Math.abs(Calc.round(qty * list) - Number(i.gross)) > 0, weighed: false };
+                return { key: uuid(), adhoc, productId: i.productId, name: i.name, variantLabel: i.variantLabel || '', unitId: i.unitId || null, unitName: i.unitName || '', factor: Number(i.factor) || 1, qty, price, pm: c.priceMode, taxRate: Number(i.taxRate) || 0, fixedRate: true, lineDiscount: 0, note: i.note || '', serial: i.serial || '', custom: list === null || Math.abs(Calc.round(qty * list) - Number(i.gross)) > 0, weighed: false };
             });
             // each saved line's discount = its own line discount + its share of the bill discount: take the shares off
             const opts = { discountType: c.discountType, discountValue: Number(c.discountValue) || 0, defaultRate: boot.defaultRate };
@@ -677,6 +692,7 @@ HP.page('/pos', {
             if (!b) return;
             const d = b.dataset;
             if (d.add) return pick(byId[d.add]);
+            if (d.custom !== undefined) return customDialog(d.custom);
             if (d.cat) { cat = d.cat; drawLeft(); return; }
             if (b.closest('[data-camscan]')) { HP.native.scan().then(code => { if (code && scan(code)) refreshProducts(); }).catch(err => ui.fail(err)); return; }
             if (b.closest('[data-seg=view]') && d.v) { P.view = d.v; savePrefs(P); drawLeft(); return; }

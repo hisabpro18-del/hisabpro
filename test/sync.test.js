@@ -52,6 +52,15 @@ test('desktop PC: activate, download, sell offline, sync both ways, revoke', { t
         assert.equal(ledgerAccount.items.length, 1);
     });
 
+    await t.test('an item typed on a PC bill (not in the product list) reaches the cloud with its name', async () => {
+        const r = await pcCall(port, 'POST', '/api/pos/sales', { items: [{ custom: true, name: 'Loose bundle', qty: 3, price: 5000 }], payments: [{ method: 'CASH', amount: 15000 }] }, token);
+        assert.equal(r.status, 200, JSON.stringify(r.data));
+        await waitFor(async () => (await h.get('/api/pos/sales')).data.sales.find(s => s.id === r.data.id));
+        assert.equal((await h.get('/api/pos/sales/' + r.data.id)).data.items[0].name, 'Loose bundle');
+        // the next one, made on the web, uses the same hidden product
+        assert.equal((await h.post('/api/pos/sales', { items: [{ custom: true, name: 'Rope', qty: 1, price: 2000 }], payments: [{ method: 'CASH', amount: 2000 }] })).status, 200);
+    });
+
     await t.test('a price change in the cloud reaches the PC', async () => {
         const p = (await h.get('/api/inventory/products/' + soap)).data;
         await h.put('/api/inventory/products/' + soap, { ...p, retailPrice: 15000 });
