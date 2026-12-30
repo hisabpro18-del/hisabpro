@@ -9,7 +9,7 @@ use the table of contents.
 > [§2.3](#23-accounts-and-who-owns-them)) and keep them in a password manager. Never commit a secret; `.env` and `render.env` are
 > git-ignored for that reason.
 
-_Last updated: 2026-12-29 · Windows app 1.0.13 · Android app 1.0.3 (built, not published) · 348 automated tests passing_
+_Last updated: 2026-12-30 · Windows app 1.0.15 · Android app 1.0.3 (built, not published) · 351 automated tests passing_
 
 **Setting up a new computer? Start with [§0](#0-moving-to-a-new-mac).**
 
@@ -593,6 +593,7 @@ All paths start with the mount. Auth = signed-in user unless noted; the permissi
 | `/api/onboarding` (onboarding.js) | `GET /` (getting-started checklist state) |
 | `/api` (sync.js, **cloud only**, device token) | `GET /desktop/status` (web answer `{isDesktop:false}`) · `POST /device/activate` (owner/manager login → device token) · `POST /sync/push` · `GET /sync/pull` · `GET /sync/snapshot` |
 | `/api/desktop` (desktop.js, **desktop only**) | `GET /status` · `POST /activate` · `POST /sync` (sync now) · `POST /server` (change server address) |
+| `/api/pc-backup` (pc-backup.js, **desktop only**) | `GET /` (folder, files, last error) · `POST /` (save a backup file now) |
 | `/api/reports` (also) | `GET /vendors` → per vendor in the period: bought, returned, paid, owed now (the phone app's Vendor Reports) |
 | `/api/mobile` (mobile.js, cloud only, public) | `GET /android` → newest APK `{ version, versionCode, url, notes }` from `mobile/release.json` |
 | `/api/approvals` | `POST /` — admin password approval for one edit / cancel / discount / refund (one-time ticket) |
@@ -829,6 +830,11 @@ and check its log.
   conflicts they should not).
 - **Read-only / blocked** client: PCs follow the same access mode as the web.
 
+**Items typed on the bill (1.0.14, "Other item"):** a bill line must belong to a product, so each shop has one hidden
+`SERVICE` product `custom-item-<tenantId>` (soft-deleted, so it is never listed and never moves stock). The line keeps
+the typed name and price. Its cost is not known, so profit reports count the whole amount as profit, under one row
+"Custom item".
+
 ### 10.5 App updates
 
 - `electron-updater` with the **GitHub provider** (`package.json` → `build.publish`: owner `hisabpro18-del`, repo
@@ -884,7 +890,7 @@ Supabase **Pro** (8 GB) before the card turns red; then set `DB_LIMIT_MB=8192` o
 ## 12. Testing
 
 - `npm test` runs every `test/*.test.js` **one file at a time** against the **local Postgres** (it must be running:
-  `npm run db:local`). 348 tests, ≈ 3–4 minutes.
+  `npm run db:local`). 351 tests, ≈ 3–4 minutes.
 - `test/helpers.js` starts the app in-process on a free port and `setup()` creates a **fresh client with its owner** through
   the super admin API (`h.get/post/put/patch/del`, `h.user('CASHIER')` adds a user and returns their token).
 - `test/pc.js` starts a **real desktop-mode server as a child process** with its own SQLite file (`startPC`, `pcCall`,
@@ -1054,6 +1060,11 @@ pg_restore --no-owner --dbname="$TARGET_URL" hisabpro-YYYY-MM-DD.dump
 (Use a `pg_dump` at least as new as the Supabase Postgres version — see Supabase → Project Settings → Infrastructure.)
 Supabase free plan has no point-in-time recovery.
 
+**On a shop PC (1.0.15):** the app saves one backup file a month by itself in **Documents → HisabPro Backups** (the
+first time it runs in that month; `src/services/pc-backup.js`, folder set by `HP_BACKUP_DIR` in `desktop/main.js`).
+**Administration → Database Backups** has **Save backup now** and **Open folder**. Files are never deleted and are not
+encrypted: a copy on a USB must be kept safe. They import with **Import Backup** (merge only).
+
 ### 15.10 Deploy went wrong
 Render → Events → **Rollback** to the previous deploy. If a migration ran, it stays applied: write a new forward
 migration rather than editing an applied one.
@@ -1152,6 +1163,8 @@ migration rather than editing an applied one.
 | 2026-12-09 | Mali Traders requirements (POS keys, Godown Management, purchase edit/delete, bill layouts). 1.0.9–1.0.10 |
 | 2026-12-14 | Requirements v4 (permissions and approvals, owner-managed users, two-step, flavours, reports, nightly cloud backup), Print A5. 1.0.11–1.0.12 |
 | 2026-12-25 | Owner can delete a dummy or test bill. 1.0.13 |
+| 2026-12-30 | POS "Other item": an item not in the product list, written on the bill. 1.0.14 |
+| 2026-12-30 | Monthly backup file on the PC (Documents → HisabPro Backups). 1.0.15 |
 
 The original plan with the phase table is in [PLAN.md](../PLAN.md); short coding rules in [docs/DEV.md](DEV.md).
 
