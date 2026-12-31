@@ -71,7 +71,7 @@
         // (the thermal receipt prints one QR code: the WhatsApp one when the shop has a WhatsApp number, else Scan & Pay)
         const size = thermalSize(r);
         const cols = r.itemLayout === 'COLUMNS'; // Receipt & POS → Thermal bill layout
-        return html`<div class="receipt ${width}${cols ? ' cols' : ''}${r.darkText === true && r.boldText !== true ? ' dark' : ''}" style="padding:4px;${thermalStyle(r)}${cols ? `;font-family:${COLS_FONT}` : ''}">
+        return html`<div class="receipt ${width}${cols ? ' cols' : ''}${fontClass(r)}${r.darkText === true && r.boldText !== true ? ' dark' : ''}" style="padding:4px;${thermalStyle(r)}${cols ? `;font-family:${COLS_FONT}` : ''}">
             ${r.showLogo && c.logo ? thermalLogo(c.logo, r, cols) : ''}
             ${nameLine(r, c, shopName, size)}
             ${c.address ? html`<div style="text-align:center">${c.address}</div>` : ''}${c.phone ? html`<div style="text-align:center">Tel: ${c.phone}</div>` : ''}${doc.ntn ? html`<div style="text-align:center">NTN: ${doc.ntn}</div>` : ''}
@@ -188,6 +188,7 @@
     // thermal text: thin with the product names bold, or every line bold; its size (Receipt & POS; 12 px by default)
     const thermalSize = r => Math.min(14, Math.max(12, Number(r.textSize) || 12));
     const thermalStyle = r => `font-size:${thermalSize(r)}px;font-weight:${r.boldText === true ? 700 : 400}`;
+    const fontClass = r => (r.thermalFont === 'TYPEWRITER' ? ' typewriter' : ''); // Receipt & POS → Thermal font
     const shopA4 = r => r.paper === 'A4' || r.paper === 'STANDARD';
     const shopPaper = r => (shopA4(r) ? (r.width === 'A5' ? 'A5' : 'A4') : 'THERMAL');
 
@@ -381,7 +382,7 @@
         const row = (l, v, b) => html`<div style="display:flex;justify-content:space-between;gap:8px;${b ? `font-weight:700;font-size:${thermalSize(r) + 2}px` : ''}"><span>${l}</span><span>${v}</span></div>`;
         const hasBal = p.balance !== null && p.balance !== undefined;
         const balWord = vendor ? 'Payable' : 'Receivable';
-        return html`<div class="receipt ${width}${r.darkText === true && r.boldText !== true ? ' dark' : ''}" style="padding:4px;${thermalStyle(r)}">
+        return html`<div class="receipt ${width}${fontClass(r)}${r.darkText === true && r.boldText !== true ? ' dark' : ''}" style="padding:4px;${thermalStyle(r)}">
             ${r.showLogo && c.logo ? thermalLogo(c.logo, r) : ''}
             ${nameLine(r, c, shopName, thermalSize(r))}
             ${c.address ? html`<div style="text-align:center">${c.address}</div>` : ''}${c.phone ? html`<div style="text-align:center">Tel: ${c.phone}</div>` : ''}

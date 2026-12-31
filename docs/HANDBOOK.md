@@ -9,7 +9,7 @@ use the table of contents.
 > [§2.3](#23-accounts-and-who-owns-them)) and keep them in a password manager. Never commit a secret; `.env` and `render.env` are
 > git-ignored for that reason.
 
-_Last updated: 2026-12-30 · Windows app 1.0.15 · Android app 1.0.3 (built, not published) · 351 automated tests passing_
+_Last updated: 2026-12-30 · Windows app 1.0.16 · Android app 1.0.3 (built, not published) · 352 automated tests passing_
 
 **Setting up a new computer? Start with [§0](#0-moving-to-a-new-mac).**
 
@@ -890,7 +890,7 @@ Supabase **Pro** (8 GB) before the card turns red; then set `DB_LIMIT_MB=8192` o
 ## 12. Testing
 
 - `npm test` runs every `test/*.test.js` **one file at a time** against the **local Postgres** (it must be running:
-  `npm run db:local`). 351 tests, ≈ 3–4 minutes.
+  `npm run db:local`). 352 tests, ≈ 3–4 minutes.
 - `test/helpers.js` starts the app in-process on a free port and `setup()` creates a **fresh client with its owner** through
   the super admin API (`h.get/post/put/patch/del`, `h.user('CASHIER')` adds a user and returns their token).
 - `test/pc.js` starts a **real desktop-mode server as a child process** with its own SQLite file (`startPC`, `pcCall`,
@@ -1165,6 +1165,7 @@ migration rather than editing an applied one.
 | 2026-12-25 | Owner can delete a dummy or test bill. 1.0.13 |
 | 2026-12-30 | POS "Other item": an item not in the product list, written on the bill. 1.0.14 |
 | 2026-12-30 | Monthly backup file on the PC (Documents → HisabPro Backups). 1.0.15 |
+| 2026-12-31 | Thermal slips print in Tahoma (0 no longer reads like 8); Receipt & POS → Thermal font keeps the old one. 1.0.16 |
 
 The original plan with the phase table is in [PLAN.md](../PLAN.md); short coding rules in [docs/DEV.md](DEV.md).
 

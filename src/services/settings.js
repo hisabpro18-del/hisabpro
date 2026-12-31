@@ -17,6 +17,7 @@ const DEFAULTS = {
         // thin text printed a little darker (each letter outlined by a hair; product names and other bold lines left as they
         // are), for printers whose thin letters come out faint or broken (shop's ask, 2026-12-09)
         darkText: false,
+        thermalFont: 'CLEAR', // thermal slips: CLEAR (Tahoma) | TYPEWRITER (the old fixed-width font)
         showShopName: true, // off when the logo already shows the name (only hidden while a logo is printed)
         logoSize: 'M', // logo on thermal receipts: S | M | L
         // thermal bill items: CLASSIC = name on its own line, "qty | rate  amount" under it; COLUMNS = Item | Qty | Rate | Amount

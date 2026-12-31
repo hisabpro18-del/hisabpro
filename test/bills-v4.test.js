@@ -134,3 +134,10 @@ test('Print A5: the A4 layout on half an A4 sheet (pg-a5), whatever the shop pap
         assert.match(String(HP.receipt.receipt(sale())), /pg-a5/, layout); // the shop's own A5 paper
     }
 });
+
+test('thermal font: clear by default, the old typewriter font only when chosen', () => {
+    setShop();
+    assert.doesNotMatch(String(HP.receipt.receipt(sale())), /typewriter/);
+    setShop({ thermalFont: 'TYPEWRITER' });
+    assert.match(String(HP.receipt.receipt(sale())), /class="receipt w80 typewriter"/);
+});
