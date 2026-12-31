@@ -9,7 +9,7 @@ use the table of contents.
 > [§2.3](#23-accounts-and-who-owns-them)) and keep them in a password manager. Never commit a secret; `.env` and `render.env` are
 > git-ignored for that reason.
 
-_Last updated: 2026-12-30 · Windows app 1.0.16 · Android app 1.0.3 (built, not published) · 352 automated tests passing_
+_Last updated: 2026-12-30 · Windows app 1.0.17 · Android app 1.0.3 (built, not published) · 352 automated tests passing_
 
 **Setting up a new computer? Start with [§0](#0-moving-to-a-new-mac).**
 
@@ -1165,7 +1165,7 @@ migration rather than editing an applied one.
 | 2026-12-25 | Owner can delete a dummy or test bill. 1.0.13 |
 | 2026-12-30 | POS "Other item": an item not in the product list, written on the bill. 1.0.14 |
 | 2026-12-30 | Monthly backup file on the PC (Documents → HisabPro Backups). 1.0.15 |
-| 2026-12-31 | Thermal slips print in Tahoma (0 no longer reads like 8); Receipt & POS → Thermal font keeps the old one. 1.0.16 |
+| 2026-12-31 | Thermal slips print in Arial (0 no longer reads like 8; the shop chose it over Tahoma); Receipt & POS → Thermal font keeps the old one. 1.0.16–1.0.17 |
 
 The original plan with the phase table is in [PLAN.md](../PLAN.md); short coding rules in [docs/DEV.md](DEV.md).
 

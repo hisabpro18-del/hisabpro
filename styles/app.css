@@ -138,9 +138,9 @@ body { @apply bg-canvas text-ink font-sans antialiased; font-size: 14px; }
   @page { margin: 6mm; }
 }
 .receipt { font-family: var(--font-mono); color: #000; background: #fff; font-size: 12px; line-height: 1.35; }
-/* Thermal slips print in Tahoma: its 0 has no line through it (the old typewriter font's 0 read like an 8 on thermal
+/* Thermal slips print in Arial: its 0 has no line through it (the old typewriter font's 0 read like an 8 on thermal
    paper). Receipt & POS → Thermal font → Old typewriter keeps the former look. */
-.receipt.w58, .receipt.w80 { font-family: Tahoma, Verdana, "HP Urdu", sans-serif; }
+.receipt.w58, .receipt.w80 { font-family: Arial, Helvetica, "HP Urdu", sans-serif; }
 .receipt.w58.typewriter, .receipt.w80.typewriter { font-family: var(--font-mono); }
 .receipt.w58 { width: 54mm; }
 .receipt.w80 { width: 72mm; }
